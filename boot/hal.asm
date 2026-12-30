@@ -56,6 +56,97 @@ kernel_entry:
     mov cl, 13
     rep movsb
 .go:
+    ; Stage 12A: Hardware CPU Security — CR0.WP + EFER.NXE + W^X/NX Page Tables
+    mov eax, 0x80000001
+    cpuid
+    xor r8, r8
+    test edx, 0x00100000          ; CPUID EDX[20] = NX support
+    jz .no_nx
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 0x00000800            ; EFER.NXE (bit 11)
+    wrmsr
+    mov r8, 0x8000000000000000    ; NX bit (bit 63)
+.no_nx:
+    ; Mark 2 MiB PDEs 2..2047 (0x400000..0xFFFFFFFF: BACKBUF, Heap, LFB) as NX
+    mov edi, 0x22010
+    mov ecx, 2046
+.pd_nx:
+    or [rdi], r8
+    add edi, 8
+    loop .pd_nx
+
+    ; Build 4 KiB PT0 @ 0x26000 covering 0x000000..0x1FFFFF
+    ; Pages 256..271 (0x100000..0x10FFFF, kernel .text/.rodata) = R/O + Exec (W^X!)
+    mov edi, 0x26000
+    xor eax, eax
+    xor ecx, ecx
+.pt0_loop:
+    mov rdx, rax
+    cmp ecx, 256
+    jb .pt0_data
+    cmp ecx, 272
+    jae .pt0_data
+    or edx, 1                     ; Present=1, R/W=0, NX=0
+    jmp .pt0_store
+.pt0_data:
+    or edx, 3                     ; Present=1, R/W=1
+    or rdx, r8                    ; + NX if supported
+.pt0_store:
+    mov [rdi], rdx
+    add eax, 0x1000
+    add edi, 8
+    inc ecx
+    cmp ecx, 512
+    jb .pt0_loop
+    mov qword [0x22000], 0x26003
+
+    ; Build 4 KiB PT1 @ 0x27000 covering 0x200000..0x3FFFFF
+    ; Pages 64..79 (0x240000..0x24FFFF, USER_EXEC_BUF) = RW + Exec; rest = RW + NX
+    mov edi, 0x27000
+    mov eax, 0x200000
+    xor ecx, ecx
+.pt1_loop:
+    mov rdx, rax
+    or edx, 3
+    cmp ecx, 64
+    jb .pt1_nx
+    cmp ecx, 80
+    jae .pt1_nx
+    jmp .pt1_store
+.pt1_nx:
+    or rdx, r8
+.pt1_store:
+    mov [rdi], rdx
+    add eax, 0x1000
+    add edi, 8
+    inc ecx
+    cmp ecx, 512
+    jb .pt1_loop
+    mov qword [0x22008], 0x27003
+
+    ; Flush TLB and enable CR0.WP (bit 16)
+    mov eax, 0x20000
+    mov cr3, rax
+    mov rax, cr0
+    or eax, 0x00010000
+    mov cr0, rax
+
+    ; Verify live CR0.WP & EFER.NXE and store flags in dword [0x5070]
+    xor r9d, r9d
+    mov rax, cr0
+    test eax, 0x00010000
+    jz .chk_nx
+    or r9d, 1
+.chk_nx:
+    mov ecx, 0xC0000080
+    rdmsr
+    test eax, 0x00000800
+    jz .sec_store
+    or r9d, 2
+.sec_store:
+    mov [0x5070], r9d
+
     xor edi, edi
     call hal_set_theme
     call rattus_blood_main
@@ -1200,13 +1291,13 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 5.1 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 6.0 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
-    db "help ver mem cpu ps df sync run fetch scan", 0        ; 7
-    db "lspci net ping install hexdump ls cat rm cls", 0      ; 8
+    db "help ver mem cpu heap ps df sync run fetch", 0        ; 7
+    db "scan shield lspci net ping install hexdump ls cat write rm cls", 0 ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 5.1 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + HTTP/SHLD", 0                    ; 11
+    db "OS:   Rattus OS 6.0 (x86-64)", 0                      ; 10
+    db "Kern: Blood 0.0.28 + Heap/WP/NX", 0                   ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
@@ -1217,9 +1308,9 @@ str_pool:
     db "NOTE.TXT", 0                                          ; 19
     db "Saved!", 0                                            ; 20
     db "README.TXT", 0                                        ; 21
-    db "Rattus OS 2.0 - 64-bit Graphical Desktop OS", 10, "Blood 0.0.28 + IDT/PIC/PIT + ATA PIO.", 10, "Built by Gemini + Antigravity.", 0 ; 22
+    db "Rattus OS 6.0 - 64-bit Graphical Desktop OS", 10, "Blood 0.0.28 + Heap/WP/NX + ATA PIO.", 10, "Built by Gemini + Antigravity.", 0 ; 22
     db "Not found.", 0                                        ; 23
-    db "Usage: cat <file> | write <file> <text>", 0           ; 24
+    db "Usage: cat/rm/run/hexdump <file> | write <f> <txt>", 0 ; 24
     db " MB (E820: ", 0                                       ; 25
     db " regs", 0                                             ; 26
     db " B / ", 0                                             ; 27
@@ -1324,8 +1415,8 @@ str_pool:
     db "Sound: OFF", 0                                        ; 126
     db "FW:  ON (drop=", 0                                    ; 127
     db ")", 0                                                 ; 128
-    db "[SHIELD] FW:ON (drop=", 0                             ; 129
-    db ") SYSCALL:GUARDED", 0                                 ; 130
+    db "[SHIELD] FW:ON WP:", 0                                ; 129
+    db " SYSCALL:GUARDED", 0                                  ; 130
     db "CORE:OK (0x", 0                                       ; 131
     db "CORE:MOD (0x", 0                                      ; 132
     db ") HELLO.BIN:OK", 0                                    ; 133
@@ -1338,3 +1429,11 @@ str_pool:
     db 13, 10, "Connection: close", 13, 10, 13, 10, 0         ; 140
     db "Horizon", 0                                           ; 141
     db "Usage: fetch <host[:port]> [path]", 0                 ; 142
+    db " NX:", 0                                              ; 143
+    db "ON", 0                                                ; 144
+    db "OFF", 0                                               ; 145
+    db "Heap: ", 0                                            ; 146
+    db " KB free, blocks=", 0                                 ; 147
+    db ", test=OK", 0                                         ; 148
+    db ", test=FAIL", 0                                       ; 149
+    db "Bad IP.", 0                                           ; 150

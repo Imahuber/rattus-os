@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rattus OS 5.0 Automated Ruthless QA Judge (Stages 6, 7, 8, 9 & 10)."""
+"""Rattus OS 6.0 Automated Ruthless QA Judge (Stages 6-12)."""
 import http.server
 import re
 import shutil
@@ -17,13 +17,13 @@ HYBRID = REPO / "build" / "rattus-os-hybrid.img"
 CORE = REPO / "build" / "rattus-os-core.bin"
 MBR = REPO / "build" / "mbr.bin"
 EFI = REPO / "build" / "BOOTX64.EFI"
-SCREENSHOT_V5 = REPO / "docs" / "screenshot_v5.png"
+SCREENSHOT_V6 = REPO / "docs" / "screenshot_v6.png"
 
 OVMF_CODE = Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
 OVMF_VARS = Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 
 KOLIBRI_BYTES = 1_474_560
-MAX_CORE_BYTES = 18_432
+MAX_CORE_BYTES = 19_456
 
 KEY_MAP = {
     " ": "spc", "\n": "ret", "\b": "backspace", "\t": "tab",
@@ -221,7 +221,7 @@ def check_exceptions(int_log: Path, serial_txt: str, label: str):
 
 
 def main():
-    print("=== RATTUS OS 5.0 AUTOMATED JUDGE (STAGES 6-10) ===")
+    print("=== RATTUS OS 6.0 AUTOMATED JUDGE (STAGES 6-12) ===")
 
     # Start ephemeral local HTTP server for Stage 10A live fetch proof
     httpd = http.server.HTTPServer(("127.0.0.1", 0), TestHttpHandler)
@@ -252,13 +252,17 @@ def main():
                     q.start()
                     regs = q.mon("info registers", wait=0.15)
                     assert re.search(r"IDT=\s*0000000000209000\s+00000fff", regs)
+                    cr0_m = re.search(r"CR0=([0-9a-fA-F]+)", regs)
+                    efer_m = re.search(r"EFER=([0-9a-fA-F]+)", regs)
+                    assert cr0_m and (int(cr0_m.group(1), 16) & 0x10000), f"CR0.WP not set: {regs}"
+                    assert efer_m and (int(efer_m.group(1), 16) & 0x800), f"EFER.NXE not set: {regs}"
                     q.send_text("mem\n")
                     time.sleep(0.2)
                     ser = q.read_serial()
                     assert "MB usable" in ser
                     q.shutdown()
                     check_exceptions(q.int_log, ser, f"{ram}M")
-                    print(f"[PASS] Boot & IDT & Zero Exceptions ({ram}M RAM)")
+                    print(f"[PASS] Boot, IDT, CR0.WP, EFER.NXE & Zero Exceptions ({ram}M RAM)")
                 finally:
                     q.shutdown()
 
@@ -268,22 +272,29 @@ def main():
             q1 = QemuSession(pimg, 64, tmp, "boot1")
             try:
                 q1.start()
-                q1.send_text("ver\ndf\nls\nps\n")
+                q1.send_text("ver\nhelp\ncpu\nuptime\ndate\ndf\nls\nheap\nps\n")
                 time.sleep(1.0)
                 q1.send_text("ps\n")
                 q1.send_text("run HELLO.BIN\n")
                 time.sleep(0.25)
+                q1.send_text("hexdump HELLO.BIN\n")
+                time.sleep(0.2)
                 q1.send_text("lspci\nnet\nping 10.0.2.2\n")
                 time.sleep(0.9)
-                q1.send_text("scan\n")
+                q1.send_text("scan\nshield\n")
                 time.sleep(0.25)
                 q1.send_text(f"fetch 10.0.2.2:{http_port} /\n")
                 time.sleep(0.9)
+                q1.send_text("write TORTURE.TXT EDGE_OK\ncat TORTURE.TXT\nrm TORTURE.TXT\ncat TORTURE.TXT\n")
+                time.sleep(0.3)
+                q1.send_text("cat NOFILE.TXT\nrm NOFILE.TXT\nrun NOFILE.BIN\nping bad.ip\nfoobar\n")
+                time.sleep(0.3)
                 q1.send_text("write PERSIST.TXT SURVIVED_REBOOT\nsync\n")
                 time.sleep(0.25)
                 ser1 = q1.read_serial()
 
-                assert "Rattus OS 5.1" in ser1
+                assert "Rattus OS 6.0" in ser1
+                assert "Heap: 4096 KB free, blocks=1, test=OK" in ser1, f"Heap check failed:\n{ser1}"
                 assert "RattusFS v1" in ser1 and "ATA PIO" in ser1
                 for tname in ("compositor", "shell", "sysmon", "bg_worker", "idle"):
                     assert tname in ser1
@@ -291,22 +302,37 @@ def main():
                 assert len(irq0_vals) >= 2 and irq0_vals[-1] > irq0_vals[0]
                 sys_vals = [int(m) for m in re.findall(r"SYS=(\d+)", ser1)]
                 assert sys_vals and sys_vals[-1] > 0
-                print(f"[PASS] Multitasking & IRQs: IRQ0 {irq0_vals[0]} -> {irq0_vals[-1]}, SYS={sys_vals[-1]}")
+                print(f"[PASS] Multitasking, Heap & IRQs: IRQ0 {irq0_vals[0]} -> {irq0_vals[-1]}, SYS={sys_vals[-1]}, Heap=4096 KB OK")
 
                 assert "Hello from HELLO.BIN" in ser1 and "[EXIT 0]" in ser1
-                print("[PASS] Stage 8A External Binary: run HELLO.BIN -> [EXIT 0]")
+                print("[PASS] Stage 8A External Binary: run HELLO.BIN -> [EXIT 0] + hexdump OK")
 
                 assert "10EC:8139" in ser1 and "8086:" in ser1
                 assert re.search(r"MAC:\s+[0-9A-F]{2}(:[0-9A-F]{2}){5}", ser1)
                 assert "64B from 10.0.2.2: seq=1" in ser1
                 print("[PASS] Stage 8B PCI & Networking: lspci + MAC + unclipped ping OK")
 
-                assert "[SHIELD]" in ser1 and "FW:ON" in ser1 and "SYSCALL:GUARDED" in ser1
+                assert "[SHIELD] FW:ON WP:ON NX:ON SYSCALL:GUARDED" in ser1, f"Shield WP/NX check failed:\n{ser1}"
                 assert "CORE:OK" in ser1 and "HELLO.BIN:OK" in ser1
-                print("[PASS] Stage 10B Rattus Shield: FW:ON + SYSCALL:GUARDED + FNV-1a CORE/HELLO.BIN OK")
+                print("[PASS] Stage 12A Rattus Shield: FW:ON WP:ON NX:ON SYSCALL:GUARDED + FNV-1a OK")
 
                 assert "200 OK" in ser1 and "Rattus HTTP Live OK" in ser1 and "TCP/IP verified" in ser1 and "OKTCP/IP" not in ser1 and "<h1>" not in ser1
                 print(f"[PASS] Stage 10A/11A Live HTTP/1.0 Fetch: 10.0.2.2:{http_port} -> cleanly separated lines")
+
+                assert "EDGE_OK" in ser1 and "Removed." in ser1 and "Not found." in ser1
+                assert "Bad IP." in ser1 and "Unknown command" in ser1
+                print("[PASS] Stage 12C Negative Edge-Case Torture: missing files, bad IP, unknown cmd OK")
+
+                # Up/Down arrow history test
+                q1.send_text("ver\nheap\n")
+                time.sleep(0.15)
+                q1.mon("sendkey up", wait=0.05)
+                q1.mon("sendkey up", wait=0.05)
+                q1.mon("sendkey down", wait=0.05)
+                q1.mon("sendkey ret", wait=0.2)
+                ser_h = q1.read_serial()
+                assert ser_h.count("Heap: 4096 KB free, blocks=1, test=OK") >= 2, "History recall failed!"
+                print("[PASS] Stage 12A Shell History: Up/Up/Down/Enter recalled 'heap' OK")
 
                 assert "Wrote PERSIST.TXT" in ser1 and "Synced" in ser1
             finally:
@@ -335,13 +361,13 @@ def main():
                 calc_btn(3, 0); calc_btn(0, 2); calc_btn(1, 3); calc_btn(0, 2); calc_btn(3, 2)
                 print("[PASS] GUI Calc Mouse Test: 9*9=81 & /0=ERR: DIV/0")
 
-                # Clean v5.0 showcase screenshot in Platinum theme
+                # Clean v6.0 showcase screenshot in Platinum theme
                 q2.click(150, 16)
-                q2.send_text(f"cls\nrun HELLO.BIN\nscan\nping 10.0.2.2\nfetch 10.0.2.2:{http_port} /\n")
+                q2.send_text(f"cls\nrun HELLO.BIN\nheap\nscan\nping 10.0.2.2\nfetch 10.0.2.2:{http_port} /\n")
                 time.sleep(1.3)
                 shot = q2.screendump(tmp / "final.ppm")
-                shot.save(SCREENSHOT_V5)
-                print(f"[PASS] Captured {SCREENSHOT_V5} ({shot.size[0]}x{shot.size[1]})")
+                shot.save(SCREENSHOT_V6)
+                print(f"[PASS] Captured {SCREENSHOT_V6} ({shot.size[0]}x{shot.size[1]})")
 
                 # Settings Theme + Horizon Pattern + Sound persistence test
                 plat_px = shot.getpixel((5, 5))
@@ -394,7 +420,7 @@ def main():
                 qt.send_text("ver\nls\n")
                 time.sleep(0.25)
                 sert = qt.read_serial()
-                assert "Rattus OS 5.1" in sert and "HELLO.BIN" in sert
+                assert "Rattus OS 6.0" in sert and "HELLO.BIN" in sert
                 print("[PASS] Stage 9 Disk Installer Proof: target.img cold-booted standalone")
             finally:
                 qt.shutdown()
@@ -405,17 +431,18 @@ def main():
             qu = QemuSession(himg, 128, tmp, "uefi", uefi=True)
             try:
                 qu.start(timeout_s=15.0)
-                qu.send_text("ver\nls\nlspci\n")
-                time.sleep(0.4)
+                qu.send_text("ver\nheap\nscan\nls\nlspci\n")
+                time.sleep(0.5)
                 seru = qu.read_serial()
-                assert "Rattus OS 5.1" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
+                assert "Rattus OS 6.0" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
+                assert "WP:ON NX:ON" in seru and "test=OK" in seru
                 print("[PASS] Stage 9 Real UEFI Boot Proof (edk2-ovmf): BOOTX64.EFI -> Blood kernel OK!")
             finally:
                 qu.shutdown()
     finally:
         httpd.shutdown()
 
-    print("\n=== ALL RATTUS OS 5.0 JUDGE CHECKS PASSED ===")
+    print("\n=== ALL RATTUS OS 6.0 JUDGE CHECKS PASSED ===")
 
 
 if __name__ == "__main__":

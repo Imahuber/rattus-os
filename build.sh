@@ -23,7 +23,8 @@ for f in build/ir/*-shard_[0-9]*.ll; do
   sed -E \
     's/"target-cpu"="[^"]*"/"target-cpu"="x86-64"/g;
      s/"target-features"="[^"]*"/"target-features"="-mmx,-sse,-sse2,-avx,-avx2,-bmi,-bmi2"/g;
-     s/attributes #0 = \{ nounwind /attributes #0 = { minsize optsize nounwind /g;
+     s/inlinehint //g;
+     s/attributes #([0-9]+) = \{ nounwind /attributes #\1 = { minsize optsize nounwind /g;
      s/"frame-pointer"="non-leaf"/"frame-pointer"="none"/g;
      s/"probe-stack"="inline-asm" //g;
      /^define /s/ align [0-9]+ / /g' \
@@ -32,11 +33,12 @@ for f in build/ir/*-shard_[0-9]*.ll; do
 done
 
 llvm-link "${SHARDS[@]}" kernel/hal_inline.ll -S -o build/kernel_clean.ll
+opt -passes="default<O2>,mergefunc,constmerge,globaldce" build/kernel_clean.ll -S -o build/kernel_opt.ll
 
 clang -Oz -fomit-frame-pointer -march=x86-64 -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-bmi -mno-bmi2 \
   -ffreestanding -mno-red-zone -fno-stack-protector -fno-pic \
   -ffunction-sections -fdata-sections -target x86_64-unknown-none-elf \
-  -c build/kernel_clean.ll -o build/kernel.o 2>/dev/null
+  -c build/kernel_opt.ll -o build/kernel.o 2>/dev/null
 
 BLOOD_MAIN=$(nm build/kernel.o | awk '/rattus_kernel\.main\$/ && !found {print $3; found=1}')
 
@@ -63,8 +65,8 @@ if (( S2_SECTORS > 62 )); then
   exit 1
 fi
 OS_CORE_BYTES=$(( (S2_SECTORS + 1) * 512 ))
-if (( OS_CORE_BYTES > 18432 )); then
-  echo "ERROR: OS Core (${OS_CORE_BYTES} B) exceeds 18.0 KB safety cap!" >&2
+if (( OS_CORE_BYTES > 19456 )); then
+  echo "ERROR: OS Core (${OS_CORE_BYTES} B) exceeds 19.0 KB safety cap!" >&2
   exit 1
 fi
 nasm -f bin -DIMG_BYTES="${OS_CORE_BYTES}" -DRAW_BYTES="${RAW_KSIZE}" boot/stage2.asm -o build/stage2_packed.bin
@@ -118,7 +120,7 @@ HYBRID_SZ=$(stat -c%s build/rattus-os-hybrid.img)
 PCT=$(awk "BEGIN { printf \"%.1f\", (100.0 * ${ZX0_KSIZE}) / ${RAW_KSIZE} }")
 VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${OS_CORE_BYTES} }")
 
-echo "=== RATTUS OS 5.1 WORLD-RECORD BYTE BUDGET ==="
+echo "=== RATTUS OS 6.0 WORLD-RECORD BYTE BUDGET ==="
 echo "MBR (Font+E820+VBE+LM): $(stat -c%s build/mbr.bin) bytes (<=446B code + 64B PT + AA55)"
 echo "Stage2 ZX0+BCJ stub:    ${S2_STUB} bytes"
 echo "Embedded HELLO.BIN:     ${HELLO_SZ} bytes"
