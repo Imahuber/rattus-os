@@ -99,10 +99,11 @@ start64:
     inc ebx
     jmp .bcj_loop
 .bcj_done:
-    mov dword [0x5008], 800
-    mov dword [0x500C], 600
-    mov dword [0x5020], IMG_BYTES
-    mov dword [0x5024], RAW_BYTES
+    mov edi, 0x5008
+    mov dword [rdi], 800
+    mov dword [rdi + 4], 600
+    mov dword [rdi + 24], IMG_BYTES
+    mov dword [rdi + 28], RAW_BYTES
     jmp rsi
 
 zx0_payload:

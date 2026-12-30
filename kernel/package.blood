@@ -44,7 +44,8 @@ Package {
             "hal_exec_user",
             "hal_hello_ptr",
             "hal_hello_len",
-            "hal_ata_io"
+            "hal_ata_io",
+            "hal_beep"
         ]
     }
 }

@@ -80,6 +80,7 @@ global hal_exec_user
 global hal_hello_ptr
 global hal_hello_len
 global hal_ata_io
+global hal_beep
 
 BACKBUF   equ 0x400000
 SCR_W     equ 800
@@ -231,7 +232,8 @@ hal_blit_rect:
 hal_icon_row:
     ; edi = icon_id (0..6), esi = row (0..11) -> eax = 12-bit row mask
     imul edi, 24
-    lea rcx, [rel icon_bitmaps + rdi]
+    lea rcx, [rel icon_bitmaps]
+    add rcx, rdi
     movzx eax, word [rcx + rsi * 2]
     ret
 
@@ -599,6 +601,22 @@ isr_syscall:
 .sys_write:
     mov rcx, rsi
     mov rsi, rdi
+    ; Stage 10B: Syscall pointer & bounds guard when running external binaries
+    cmp dword [SYS_META + 0x18], 0
+    je .sw_guard_ok
+    cmp rsi, 0x240000
+    jb .sw_bad_ptr
+    cmp rsi, 0x250000
+    jae .sw_bad_ptr
+    mov eax, 0x250000
+    sub eax, esi
+    cmp ecx, eax
+    ja .sw_bad_ptr
+    jmp .sw_guard_ok
+.sw_bad_ptr:
+    mov rax, -1
+    jmp .sys_ret
+.sw_guard_ok:
     test rcx, rcx
     jnz .sw_len_ok
     ; Compute NUL-terminated length (capped at 512 B)
@@ -708,6 +726,37 @@ hal_hello_ptr:
 
 hal_hello_len:
     mov eax, hello_bin_end - hello_bin_data
+    ret
+
+; Stage 10C: PC Speaker tone via PIT Channel 2 (0x42/0x43/0x61)
+hal_beep:
+    ; edi = PIT divisor (1193182 / freq_hz), esi = duration in 100 Hz PIT ticks
+    test edi, edi
+    jz .bp_ret
+    mov al, 0xB6
+    out 0x43, al
+    mov eax, edi
+    out 0x42, al
+    shr eax, 8
+    out 0x42, al
+    in al, 0x61
+    or al, 0x03
+    out 0x61, al
+    mov r8, [IRQ_STATE]
+    mov ecx, 0x200000
+.bp_wait:
+    mov rax, [IRQ_STATE]
+    sub rax, r8
+    cmp eax, esi
+    jae .bp_off
+    pause
+    dec ecx
+    jnz .bp_wait
+.bp_off:
+    in al, 0x61
+    and al, 0xFC
+    out 0x61, al
+.bp_ret:
     ret
 
 hal_syscall:
@@ -1166,13 +1215,13 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 4.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 5.0 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
-    db "help ver mem cpu ps df sync run hexdump", 0           ; 7
-    db "lspci net ping install ls cat write rm cls", 0        ; 8
+    db "help ver mem cpu ps df sync run fetch scan", 0        ; 7
+    db "lspci net ping install hexdump ls cat rm cls", 0      ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 4.0 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + UEFI/NET", 0                     ; 11
+    db "OS:   Rattus OS 5.0 (x86-64)", 0                      ; 10
+    db "Kern: Blood 0.0.28 + HTTP/SHLD", 0                    ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
@@ -1286,3 +1335,21 @@ str_pool:
     db "Installed 64 KB OK!", 0                               ; 122
     db "Slave", 0                                             ; 123
     db "Sec", 0                                               ; 124
+    db "Sound: ON", 0                                         ; 125
+    db "Sound: OFF", 0                                        ; 126
+    db "FW:  ON (drop=", 0                                    ; 127
+    db ")", 0                                                 ; 128
+    db "[SHIELD] FW:ON (drop=", 0                             ; 129
+    db ") SYSCALL:GUARDED", 0                                 ; 130
+    db "CORE:OK (0x", 0                                       ; 131
+    db "CORE:MOD (0x", 0                                      ; 132
+    db ") HELLO.BIN:OK", 0                                    ; 133
+    db ") HELLO.BIN:MOD", 0                                   ; 134
+    db "DNS fail.", 0                                         ; 135
+    db "TCP fail.", 0                                         ; 136
+    db "No response.", 0                                      ; 137
+    db "GET ", 0                                              ; 138
+    db " HTTP/1.0", 0                                         ; 139
+    db "Host: ", 0                                            ; 140
+    db "Connection: close", 0                                 ; 141
+    db "Usage: fetch <host[:port]> [path]", 0                 ; 142

@@ -246,7 +246,7 @@ EFI_STATUS __attribute__((ms_abi)) efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_T
     /* 2. Copy clean-room 8x16 bitmap font -> 0x6000 (4096 B) */
     memset((void *)0x6000, 0, 4096);
     for (int ch = 32; ch < 128; ch++) {
-        memcpy((void *)(0x6000 + ch * 16), uefi_font96[ch - 32], 16);
+        memcpy((void *)(uintptr_t)(0x6000 + ch * 16), uefi_font96[ch - 32], 16);
     }
 
     /* 3. Write Rattus OS boot info block @ 0x5000 */
@@ -300,10 +300,10 @@ EFI_STATUS __attribute__((ms_abi)) efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_T
     memset((void *)0x20000, 0, 0x6000);
     *(uint64_t *)0x20000 = 0x21003ULL;
     for (int i = 0; i < 4; i++) {
-        *(uint64_t *)(0x21000 + i * 8) = 0x22003ULL + (uint64_t)i * 0x1000ULL;
+        *(uint64_t *)(uintptr_t)(0x21000 + i * 8) = 0x22003ULL + (uint64_t)i * 0x1000ULL;
     }
     for (int i = 0; i < 2048; i++) {
-        *(uint64_t *)(0x22000 + i * 8) = 0x00000083ULL + (uint64_t)i * 0x200000ULL;
+        *(uint64_t *)(uintptr_t)(0x22000 + i * 8) = 0x00000083ULL + (uint64_t)i * 0x200000ULL;
     }
     __asm__ volatile("mov %0, %%cr3" : : "r"(0x20000ULL) : "memory");
 
