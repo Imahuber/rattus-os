@@ -33,7 +33,7 @@ for f in build/ir/*-shard_[0-9]*.ll; do
 done
 
 llvm-link "${SHARDS[@]}" kernel/hal_inline.ll -S -o build/kernel_clean.ll
-opt -passes="default<O2>,mergefunc,constmerge,globaldce" build/kernel_clean.ll -S -o build/kernel_opt.ll
+opt -passes="function(sroa,instcombine<no-verify-fixpoint>,simplifycfg),mergefunc,constmerge,globaldce" build/kernel_clean.ll -S -o build/kernel_opt.ll
 
 clang -Oz -fomit-frame-pointer -march=x86-64 -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-bmi -mno-bmi2 \
   -ffreestanding -mno-red-zone -fno-stack-protector -fno-pic \
@@ -120,7 +120,7 @@ HYBRID_SZ=$(stat -c%s build/rattus-os-hybrid.img)
 PCT=$(awk "BEGIN { printf \"%.1f\", (100.0 * ${ZX0_KSIZE}) / ${RAW_KSIZE} }")
 VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${OS_CORE_BYTES} }")
 
-echo "=== RATTUS OS 6.0 WORLD-RECORD BYTE BUDGET ==="
+echo "=== RATTUS OS 6.1 WORLD-RECORD BYTE BUDGET ==="
 echo "MBR (Font+E820+VBE+LM): $(stat -c%s build/mbr.bin) bytes (<=446B code + 64B PT + AA55)"
 echo "Stage2 ZX0+BCJ stub:    ${S2_STUB} bytes"
 echo "Embedded HELLO.BIN:     ${HELLO_SZ} bytes"

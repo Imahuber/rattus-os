@@ -636,16 +636,27 @@ isr_irq0:
 isr_irq1:
     push rax
     push rcx
+    push rdx
+    in al, 0x64
+    test al, 0x01
+    jz .irq1_eoi
+    test al, 0x20                      ; never steal an AUX mouse byte
+    jnz .irq1_eoi
     in al, 0x60
     mov ecx, [IRQ_STATE + 0x20]        ; kbd_head
+    mov edx, ecx
+    inc dl
+    movzx edx, dl
+    cmp edx, [IRQ_STATE + 0x24]        ; ring full?
+    je .irq1_eoi
     and ecx, 0xFF
     mov [KBD_RING + rcx], al
-    inc cl
-    movzx ecx, cl
-    mov [IRQ_STATE + 0x20], ecx
+    mov [IRQ_STATE + 0x20], edx
     inc qword [IRQ_STATE + 0x08]       ; irq1_count++
+.irq1_eoi:
     mov al, 0x20
     out 0x20, al
+    pop rdx
     pop rcx
     pop rax
     iretq
@@ -653,17 +664,34 @@ isr_irq1:
 isr_irq12:
     push rax
     push rcx
+    push rdx
+    push r8
+    mov r8d, 16                        ; drain up to 16 queued AUX bytes per IRQ
+.irq12_drain:
+    in al, 0x64
+    and al, 0x21
+    cmp al, 0x21
+    jne .irq12_eoi
     in al, 0x60
     mov ecx, [IRQ_STATE + 0x28]        ; mouse_head
+    mov edx, ecx
+    inc dl
+    movzx edx, dl
+    cmp edx, [IRQ_STATE + 0x2C]        ; drop only on full ring (never overwrite tail)
+    je .irq12_next
     and ecx, 0xFF
     mov [MOU_RING + rcx], al
-    inc cl
-    movzx ecx, cl
-    mov [IRQ_STATE + 0x28], ecx
+    mov [IRQ_STATE + 0x28], edx
     inc qword [IRQ_STATE + 0x10]       ; irq12_count++
+.irq12_next:
+    dec r8d
+    jnz .irq12_drain
+.irq12_eoi:
     mov al, 0x20
     out 0xA0, al
     out 0x20, al
+    pop r8
+    pop rdx
     pop rcx
     pop rax
     iretq
@@ -1291,12 +1319,12 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 6.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 6.1 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
-    db "help ver mem cpu heap ps df sync run fetch", 0        ; 7
-    db "scan shield lspci net ping install hexdump ls cat write rm cls", 0 ; 8
+    db "help ver mem cpu heap ps df sync ls cp edit", 0       ; 7
+    db "cat write rm run hexdump net ping fetch scan", 0      ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 6.0 (x86-64)", 0                      ; 10
+    db "OS:   Rattus OS 6.1 (x86-64)", 0                      ; 10
     db "Kern: Blood 0.0.28 Heap/WP/NX", 0                     ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
@@ -1308,7 +1336,7 @@ str_pool:
     db "NOTE.TXT", 0                                          ; 19
     db "Saved!", 0                                            ; 20
     db "README.TXT", 0                                        ; 21
-    db "Rattus OS 6.0 - 64-bit Graphical Desktop OS", 10, "Blood 0.0.28 + Heap/WP/NX + ATA PIO.", 10, "Built by Gemini + Antigravity.", 0 ; 22
+    db "Rattus OS 6.1 - 64-bit Graphical Desktop OS", 10, "Blood 0.0.28 + Heap/WP/NX + ATA PIO.", 10, "Built by Gemini + Antigravity.", 0 ; 22
     db "Not found.", 0                                        ; 23
     db "Usage: cat/rm/run/hexdump <file> | write <f> <txt>", 0 ; 24
     db " MB (E820: ", 0                                       ; 25
@@ -1365,7 +1393,7 @@ str_pool:
     db "Files: ", 0                                           ; 76
     db " Used: ", 0                                           ; 77
     db " B / 32000 B", 0                                      ; 78
-    db "Core: ", 0                                            ; 79
+    db "Run", 0                                               ; 79
     db " B  Disk: 65536 B  Syncs: ", 0                        ; 80
     db "FREE", 0                                              ; 81
     db "HELLO.BIN", 0                                         ; 82

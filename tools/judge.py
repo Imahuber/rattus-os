@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rattus OS 6.0 Automated Ruthless QA Judge (Stages 6-12)."""
+"""Rattus OS 6.1 Automated Ruthless QA Judge (Stages 6-13)."""
 import http.server
 import re
 import shutil
@@ -221,7 +221,7 @@ def check_exceptions(int_log: Path, serial_txt: str, label: str):
 
 
 def main():
-    print("=== RATTUS OS 6.0 AUTOMATED JUDGE (STAGES 6-12) ===")
+    print("=== RATTUS OS 6.1 AUTOMATED JUDGE (STAGES 6-13) ===")
 
     # Start ephemeral local HTTP server for Stage 10A live fetch proof
     httpd = http.server.HTTPServer(("127.0.0.1", 0), TestHttpHandler)
@@ -293,7 +293,7 @@ def main():
                 time.sleep(0.25)
                 ser1 = q1.read_serial()
 
-                assert "Rattus OS 6.0" in ser1
+                assert "Rattus OS 6.1" in ser1
                 assert "Heap: 4096 KB free, blocks=1, test=OK" in ser1, f"Heap check failed:\n{ser1}"
                 assert "RattusFS v1" in ser1 and "ATA PIO" in ser1
                 for tname in ("compositor", "shell", "sysmon", "bg_worker", "idle"):
@@ -335,6 +335,9 @@ def main():
                 print("[PASS] Stage 12A Shell History: Up/Up/Down/Enter recalled 'heap' OK")
 
                 assert "Wrote PERSIST.TXT" in ser1 and "Synced" in ser1
+                q1.send_text("cp PERSIST.TXT COPY.TXT\nsync\n")
+                time.sleep(0.25)
+                assert "Wrote COPY.TXT" in q1.read_serial()
             finally:
                 q1.shutdown()
 
@@ -342,12 +345,52 @@ def main():
             q2 = QemuSession(pimg, 64, tmp, "boot2")
             try:
                 q2.start()
-                q2.send_text("cat PERSIST.TXT\n")
+                q2.send_text("cat PERSIST.TXT\ncat COPY.TXT\n")
                 time.sleep(0.25)
-                assert "SURVIVED_REBOOT" in q2.read_serial()
-                print("[PASS] Two-Boot Reboot Persistence: PERSIST.TXT -> SURVIVED_REBOOT")
+                s2 = q2.read_serial()
+                assert s2.count("SURVIVED_REBOOT") >= 2, f"PERSIST/COPY failed:\n{s2}"
+                q2.send_text("rm COPY.TXT\n")
+                time.sleep(0.15)
+                print("[PASS] Two-Boot Reboot Persistence + cp: PERSIST.TXT & COPY.TXT -> SURVIVED_REBOOT")
 
                 q2.home_cursor()
+                # Fast-mouse stress test (30 rapid bursts + drag SysInfo)
+                for i in range(15):
+                    q2.sock.sendall(b"mouse_move 45 20\n")
+                    time.sleep(0.005)
+                    q2.sock.sendall(b"mouse_move -45 -20\n")
+                    time.sleep(0.005)
+                q2._drain()
+                q2.home_cursor()
+                sys_before = q2.screendump(tmp / "sys_before.ppm").crop((490, 42, 786, 274))
+                q2.move_to(580, 56)
+                q2.sock.sendall(b"mouse_button 1\n")
+                time.sleep(0.05)
+                q2.move_to(500, 90)
+                time.sleep(0.05)
+                q2.sock.sendall(b"mouse_button 0\n")
+                time.sleep(0.12)
+                q2._drain()
+                sys_after = q2.screendump(tmp / "sys_after.ppm").crop((490, 42, 786, 274))
+                assert list(sys_before.get_flattened_data()) != list(sys_after.get_flattened_data()), "Window drag did not move SysInfo!"
+                # Drag SysInfo back
+                q2.move_to(500, 90)
+                q2.sock.sendall(b"mouse_button 1\n")
+                time.sleep(0.05)
+                q2.move_to(580, 56)
+                time.sleep(0.05)
+                q2.sock.sendall(b"mouse_button 0\n")
+                time.sleep(0.12)
+                q2._drain()
+                print("[PASS] Stage 13A Fast-Mouse Stress & Window Drag: 30 bursts + drag OK")
+
+                # Smart Files [Run] test on HELLO.BIN (row 1, y=484, x=384)
+                pre_run = q2.read_serial().count("Hello from HELLO.BIN")
+                q2.click(384, 484)
+                time.sleep(0.25)
+                post_run = q2.read_serial().count("Hello from HELLO.BIN")
+                assert post_run > pre_run, f"Files [Run] on HELLO.BIN did not execute! ({pre_run} -> {post_run})"
+                print("[PASS] Stage 13B Smart Files [Run]: clicked HELLO.BIN -> executed in Shell!")
                 def calc_btn(r, c):
                     q2.click(533 + c * 68, 396 + r * 48)
                 calc_btn(0, 2); calc_btn(1, 3); calc_btn(0, 2); calc_btn(3, 2)
@@ -420,7 +463,7 @@ def main():
                 qt.send_text("ver\nls\n")
                 time.sleep(0.25)
                 sert = qt.read_serial()
-                assert "Rattus OS 6.0" in sert and "HELLO.BIN" in sert
+                assert "Rattus OS 6.1" in sert and "HELLO.BIN" in sert
                 print("[PASS] Stage 9 Disk Installer Proof: target.img cold-booted standalone")
             finally:
                 qt.shutdown()
@@ -434,7 +477,7 @@ def main():
                 qu.send_text("ver\nheap\nscan\nls\nlspci\n")
                 time.sleep(0.5)
                 seru = qu.read_serial()
-                assert "Rattus OS 6.0" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
+                assert "Rattus OS 6.1" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
                 assert "WP:ON NX:ON" in seru and "test=OK" in seru
                 print("[PASS] Stage 9 Real UEFI Boot Proof (edk2-ovmf): BOOTX64.EFI -> Blood kernel OK!")
             finally:
@@ -442,7 +485,7 @@ def main():
     finally:
         httpd.shutdown()
 
-    print("\n=== ALL RATTUS OS 6.0 JUDGE CHECKS PASSED ===")
+    print("\n=== ALL RATTUS OS 6.1 JUDGE CHECKS PASSED ===")
 
 
 if __name__ == "__main__":
