@@ -443,13 +443,15 @@ hal_irq_init:
     cmp edi, 256
     jb .fill_spurious
 
-    ; 2. Install CPU exception stubs 0..31
+    ; 2. Install CPU exception stubs 0..31 (fixed 10-byte stride, zero pointer table)
     xor edi, edi
-    lea rsi, [rel exc_stub_table]
+    lea rax, [rel exc_stub_0]
 .fill_exc:
-    mov rax, [rsi + rdi * 8]
+    push rax
     mov dl, 0x8E
     call set_idt_gate
+    pop rax
+    add rax, 10
     inc edi
     cmp edi, 32
     jb .fill_exc
@@ -773,13 +775,15 @@ hal_syscall:
 exc_stub_%1:
     push qword 0
     push qword %1
-    jmp exc_common
+    jmp near exc_common
+    times 10 - ($ - exc_stub_%1) nop
 %endmacro
 
 %macro EXC_ERR 1
 exc_stub_%1:
     push qword %1
-    jmp exc_common
+    jmp near exc_common
+    times 10 - ($ - exc_stub_%1) nop
 %endmacro
 
 EXC_NOERR 0
@@ -839,39 +843,30 @@ exc_common:
     mov r8d, 5
     call hal_fill_rect
 
-    ; Title + diagnostic lines (both framebuffer & COM1 serial)
+    ; Title + 4 diagnostic register rows (looped for size)
     mov r8d, 110
     mov r9d, 165
     lea rsi, [rel panic_hdr]
     call .panic_str
 
+    push r15
+    push r14
+    push r13
+    push r12
+    mov r12, rsp
+    lea rsi, [rel panic_labels]
+    mov r13d, 4
+    mov r14d, 205
+.p_rows:
     mov r8d, 110
-    mov r9d, 205
-    lea rsi, [rel panic_vec]
+    mov r9d, r14d
     call .panic_str
-    mov rax, r12
+    mov rax, [r12]
+    add r12, 8
     call .panic_hex
-
-    mov r8d, 110
-    mov r9d, 230
-    lea rsi, [rel panic_err]
-    call .panic_str
-    mov rax, r13
-    call .panic_hex
-
-    mov r8d, 110
-    mov r9d, 255
-    lea rsi, [rel panic_rip]
-    call .panic_str
-    mov rax, r14
-    call .panic_hex
-
-    mov r8d, 110
-    mov r9d, 280
-    lea rsi, [rel panic_cr2]
-    call .panic_str
-    mov rax, r15
-    call .panic_hex
+    add r14d, 25
+    dec r13d
+    jnz .p_rows
 
     mov r8d, 110
     mov r9d, 320
@@ -1101,19 +1096,9 @@ idtr_desc:
     dw 4095
     dq IDT_ADDR
 
-exc_stub_table:
-    %assign i 0
-    %rep 32
-        dq exc_stub_%+ i
-        %assign i i+1
-    %endrep
-
-panic_hdr: db "*** RATTUS OS KERNEL PANIC ***", 0
-panic_vec: db "EXCEPTION VEC: 0x", 0
-panic_err: db "ERROR CODE:    0x", 0
-panic_rip: db "FAULTING RIP:  0x", 0
-panic_cr2: db "CR2 ADDRESS:   0x", 0
-panic_hlt: db "SYSTEM HALTED.", 0
+panic_hdr:    db "*** RATTUS OS KERNEL PANIC ***", 0
+panic_labels: db "VEC: 0x", 0, "ERR: 0x", 0, "RIP: 0x", 0, "CR2: 0x", 0
+panic_hlt:    db "SYSTEM HALTED.", 0
 
 null_idt:
     dw 0
@@ -1215,12 +1200,12 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 5.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 5.1 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
     db "help ver mem cpu ps df sync run fetch scan", 0        ; 7
     db "lspci net ping install hexdump ls cat rm cls", 0      ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 5.0 (x86-64)", 0                      ; 10
+    db "OS:   Rattus OS 5.1 (x86-64)", 0                      ; 10
     db "Kern: Blood 0.0.28 + HTTP/SHLD", 0                    ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
@@ -1349,7 +1334,7 @@ str_pool:
     db "TCP fail.", 0                                         ; 136
     db "No response.", 0                                      ; 137
     db "GET ", 0                                              ; 138
-    db " HTTP/1.0", 0                                         ; 139
-    db "Host: ", 0                                            ; 140
-    db "Connection: close", 0                                 ; 141
+    db " HTTP/1.0", 13, 10, "Host: ", 0                       ; 139
+    db 13, 10, "Connection: close", 13, 10, 13, 10, 0         ; 140
+    db "Horizon", 0                                           ; 141
     db "Usage: fetch <host[:port]> [path]", 0                 ; 142

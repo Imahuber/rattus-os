@@ -512,9 +512,14 @@ fn fs_sync() -> u32 needs { Hal } {
 }
 
 @overflow(wrap)
+fn ui_click() needs { Hal } {
+    if st_r32(120) != 0 { Hal.beep(900, 1) }
+}
+
+@overflow(wrap)
 fn theme_apply(t: u32, p: u32) needs { Hal } {
     let tc = if t > 3 { 0 } else { t }
-    let pc = if p > 2 { 0 } else { p }
+    let pc = if p > 3 { 0 } else { p }
     st_w32(100, tc)
     st_w32(104, pc)
     Hal.set_theme(tc)
@@ -540,7 +545,7 @@ fn theme_load_cfg() needs { Hal } {
         if sz >= 2 {
             let t = Hal.r8(base + 24)
             let p = Hal.r8(base + 25)
-            if t >= 48 && t <= 51 && p >= 48 && p <= 50 {
+            if t >= 48 && t <= 51 && p >= 48 && p <= 51 {
                 theme_apply((t - 48).to_u32(), (p - 48).to_u32())
             }
         }
@@ -1143,7 +1148,7 @@ fn http_print_body() needs { Hal } {
         s += 1
     }
 
-    // Strip HTML tags and wrap at 46 chars (max 6 lines)
+    // Strip HTML tags with clean block-tag line breaks & spacing (max 6 lines)
     buf_reset()
     let in_tag: u32 = 0
     let last_sp: u32 = 1
@@ -1153,10 +1158,32 @@ fn http_print_body() needs { Hal } {
     while p < hlen && lines < 6 {
         let c = Hal.r8(0x257000 + p.to_u64())
         p += 1
-        if c == 60 { in_tag = 1; continue }      // '<'
-        if c == 62 { in_tag = 0; continue }      // '>'
-        if in_tag != 0 { continue }
-        if c == 13 { continue }
+        if c == 60 {
+            // '<' : flush line on closing/block tags (</, <p, <h, <br, <div, <li)
+            if p < hlen && col > 0 {
+                let c1 = Hal.r8(0x257000 + p.to_u64())
+                let lc = c1 | 32
+                if c1 == 47 || lc == 112 || lc == 104 || lc == 98 || lc == 100 || lc == 108 {
+                    sh_push_buf(20)
+                    buf_reset()
+                    col = 0
+                    lines += 1
+                    last_sp = 1
+                }
+            }
+            in_tag = 1
+            continue
+        }
+        if c == 62 {
+            in_tag = 0
+            if col > 0 && last_sp == 0 && col < 45 {
+                buf_ch(32)
+                col += 1
+                last_sp = 1
+            }
+            continue
+        }
+        if in_tag != 0 || c == 13 { continue }
         if c == 10 || c == 32 || c == 9 {
             if last_sp == 0 && col < 45 {
                 buf_ch(32)
@@ -1720,18 +1747,13 @@ fn sh_exec_cmd() needs { Hal } {
             } else if net_ensure_gw() == 0 {
                 sh_push_id(101, 14)
             } else {
-                // Build HTTP/1.0 GET request in 0x256300
+                // Build HTTP/1.0 GET request in 0x256300 using merged templates
                 let rp = http_append_cstr(0, Hal.str_ptr(138))
                 if arg2_len > 0 { rp = http_append_slice(rp, 0x202910 + arg2.to_u64(), arg2_len) }
                 else { Hal.w8(0x256300 + rp.to_u64(), 47); rp += 1 }
                 rp = http_append_cstr(rp, Hal.str_ptr(139))
-                Hal.w8(0x256300 + rp.to_u64(), 13); Hal.w8(0x256300 + rp.to_u64() + 1, 10); rp += 2
-                rp = http_append_cstr(rp, Hal.str_ptr(140))
                 rp = http_append_slice(rp, h_ptr, h_len)
-                Hal.w8(0x256300 + rp.to_u64(), 13); Hal.w8(0x256300 + rp.to_u64() + 1, 10); rp += 2
-                rp = http_append_cstr(rp, Hal.str_ptr(141))
-                Hal.w8(0x256300 + rp.to_u64(), 13); Hal.w8(0x256300 + rp.to_u64() + 1, 10)
-                Hal.w8(0x256300 + rp.to_u64() + 2, 13); Hal.w8(0x256300 + rp.to_u64() + 3, 10); rp += 4
+                rp = http_append_cstr(rp, Hal.str_ptr(140))
 
                 // TCP handshake: SYN -> SYN-ACK -> ACK
                 Hal.w32(0x256068, 49152 + (Hal.vr64(0x208000) & 0xFF).to_u32())
@@ -2128,6 +2150,7 @@ fn calc_eval() needs { Hal } {
 
 @overflow(wrap)
 fn calc_press(k: u8) needs { Hal } {
+    ui_click()
     if k == 67 || k == 99 || k == 27 {
         // C / Clear
         Hal.w64(0x206000, 0)
@@ -2211,6 +2234,22 @@ fn draw_desktop() needs { Hal } {
                 gx += 24
             }
             gy += 24
+        }
+    } else if pat == 3 {
+        // Horizon: classic ordered-dither vertical workstation gradient
+        let gy: i32 = 220
+        while gy < 600 {
+            if gy >= 440 {
+                Hal.fill_rect(0, gy, 800, 160, 1)
+                break
+            } else if gy >= 320 || (gy & 2) == 0 {
+                let gx: i32 = if (gy & 2) != 0 { 2 } else { 0 }
+                while gx < 800 {
+                    Hal.fill_rect(gx, gy, 2, 2, 1)
+                    gx += 4
+                }
+            }
+            gy += 2
         }
     }
 }
@@ -2506,17 +2545,18 @@ fn draw_settings_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
     let _ = draw_str_id(wx + 16, wy + 102, 109, 19, 10)
     let cur_p = st_r32(104)
     let p: u32 = 0
-    while p < 3 {
+    while p < 4 {
         let bx = wx + 16 + (p * 96).to_i32()
         let sel = p == cur_p
-        draw_btn(bx, wy + 124, 90, 26, if sel { 4 } else { 3 }, 8, 114 + p, 19)
+        let pid: u32 = if p == 3 { 141 } else { 114 + p }
+        draw_btn(bx, wy + 124, 90, 26, if sel { 4 } else { 3 }, 8, pid, 19)
         if sel { Hal.fill_rect(bx + 1, wy + 147, 88, 2, 9) }
         p += 1
     }
 
-    draw_btn(wx + 312, wy + 124, 78, 26, 9, 8, 18, 10)
+    draw_btn(wx + 312, wy + 96, 84, 22, 9, 8, 18, 10)
     if st_r32(108) != 0 {
-        let _ = draw_str_id(wx + 318, wy + 102, 20, 12, 8)
+        let _ = draw_str_id(wx + 244, wy + 99, 20, 12, 8)
     }
 
     Hal.fill_rect(wx + 14, wy + 168, ww - 28, 1, 8)
@@ -2651,21 +2691,20 @@ fn handle_app_click(id: u32, rx: i32, ry: i32) needs { Hal } {
         }
     } else if id == 5 {
         // Settings window clicks
+        ui_click()
         if ry >= 62 && ry < 88 {
             let t = Hal.sdiv((rx - 16).to_i64(), 96).to_i32()
             if rx >= 16 && t >= 0 && t < 4 {
                 st_w32(108, 0)
                 theme_apply(t.to_u32(), st_r32(104))
             }
+        } else if ry >= 96 && ry < 118 && rx >= 312 && rx < 396 {
+            theme_save_cfg()
         } else if ry >= 124 && ry < 150 {
-            if rx >= 312 && rx < 390 {
-                theme_save_cfg()
-            } else {
-                let p = Hal.sdiv((rx - 16).to_i64(), 96).to_i32()
-                if rx >= 16 && p >= 0 && p < 3 {
-                    st_w32(108, 0)
-                    theme_apply(st_r32(100), p.to_u32())
-                }
+            let p = Hal.sdiv((rx - 16).to_i64(), 96).to_i32()
+            if rx >= 16 && p >= 0 && p < 4 {
+                st_w32(108, 0)
+                theme_apply(st_r32(100), p.to_u32())
             }
         } else if ry >= 208 && ry < 236 && rx >= 16 && rx < 216 {
             if st_r32(112) == 0 {

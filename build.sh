@@ -118,7 +118,7 @@ HYBRID_SZ=$(stat -c%s build/rattus-os-hybrid.img)
 PCT=$(awk "BEGIN { printf \"%.1f\", (100.0 * ${ZX0_KSIZE}) / ${RAW_KSIZE} }")
 VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${OS_CORE_BYTES} }")
 
-echo "=== RATTUS OS 5.0 WORLD-RECORD BYTE BUDGET ==="
+echo "=== RATTUS OS 5.1 WORLD-RECORD BYTE BUDGET ==="
 echo "MBR (Font+E820+VBE+LM): $(stat -c%s build/mbr.bin) bytes (<=446B code + 64B PT + AA55)"
 echo "Stage2 ZX0+BCJ stub:    ${S2_STUB} bytes"
 echo "Embedded HELLO.BIN:     ${HELLO_SZ} bytes"

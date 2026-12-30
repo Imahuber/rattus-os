@@ -1,6 +1,6 @@
-# Rattus OS 5.0 — 17.5 KB Hybrid BIOS/UEFI 64-Bit Workstation OS
+# Rattus OS 5.1 — 17.5 KB Hybrid BIOS/UEFI 64-Bit Workstation OS
 
-![Rattus OS 5.0 Desktop](docs/screenshot_v5.png)
+![Rattus OS 5.1 Desktop](docs/screenshot_v5.png)
 
 > **AI-Built Transparency Disclosure:** Rattus OS was designed, engineered, and verified exclusively by **Gemini + Antigravity** (zero Claude or ChatGPT) in **Blood `0.0.28`** + minimal freestanding x86-64 `nasm` / clean-room C, with **zero GRUB**, **zero Limine**, **zero libc**, and **zero third-party runtime blobs**. Released under the **MIT License** (see [LICENSE](LICENSE)).
 
@@ -28,10 +28,10 @@
 | **MBR Boot Sector** (`boot/mbr.asm`) | **512 B** | `<= 446 B` code (INT 13h LBA, 0-byte BIOS 8×16 font, E820, VBE, Long Mode) + 64 B PT + `0xAA55` |
 | **Stage 2 Decompressor** (`boot/stage2.asm`) | **221 B** | 64-bit self-extracting **ZX0** + bijective x86 `E8` BCJ reverse filter |
 | **Embedded `HELLO.BIN`** (`apps/hello.asm`) | **92 B** | External x86-64 binary pre-seeded on RattusFS (`int 0x80`) |
-| **Kernel Payload (ZX0+BCJ)** | **16,754 B** | Compresses **27,473 B** Blood `0.0.28` + HAL kernel to **61.0%** (bit-exact verified) |
+| **Kernel Payload (ZX0+BCJ)** | **16,910 B** | Compresses **27,673 B** Blood `0.0.28` + HAL kernel to **61.1%** (bit-exact verified) |
 | **OS Core (512 B-padded)** | **17,920 B** | **17.5 KB (35 sectors)** — **82.3× smaller than KolibriOS** |
 | **BIOS Disk Image** (`build/rattus-os.img`) | **65,536 B** | 64.0 KB = 32 KB Core Zone + 32 KB persistent RattusFS v1 |
-| **UEFI Bootloader** (`build/BOOTX64.EFI`) | **22,016 B** | Clean-room C + UEFI GOP + ZX0+BCJ (zero GRUB/Limine) |
+| **UEFI Bootloader** (`build/BOOTX64.EFI`) | **22,528 B** | Clean-room C + UEFI GOP + ZX0+BCJ (zero GRUB/Limine) |
 | **Hybrid BIOS+UEFI Image** (`build/rattus-os-hybrid.img`) | **4,194,304 B** | 4.0 MB bootable on Legacy BIOS and modern UEFI (`edk2-ovmf` verified) |
 
 ---
@@ -43,10 +43,10 @@
 - `run HELLO.BIN` → `Hello from HELLO.BIN (PID=2) via int 0x80! [EXIT 0]`
 - `lspci` (`10EC:8139`), `net` MAC readout, and unclipped `ping 10.0.2.2`
 - **Rattus Shield (`scan`):** `[SHIELD] FW:ON (drop=0) SYSCALL:GUARDED`, `CORE:OK`, `HELLO.BIN:OK`
-- **Live HTTP/1.0 `fetch`:** `10.0.2.2:<port> /` → `HTTP/1.0 200 OK` + HTML-stripped `Rattus HTTP Live OK`
+- **Live HTTP/1.0 `fetch`:** `10.0.2.2:<port> /` → `HTTP/1.0 200 OK` + cleanly separated lines (`Rattus HTTP Live OK` / `TCP/IP verified`)
 - Two-boot ATA PIO reboot persistence (`PERSIST.TXT` → `SURVIVED_REBOOT`)
 - GUI `Calc` (`9*9=81`, `/0=ERR: DIV/0`) & `docs/screenshot_v5.png`
-- **`Settings` + `Sound` persistence:** `Amber` + `Sound: OFF` → `[Save]` → cold reboot → `THEME.CFG=200`
+- **`Settings` + `Horizon` + `Sound` persistence:** `Amber` + `Horizon` + `Sound: OFF` → `[Save]` → cold reboot → `THEME.CFG=230`
 - **Live Disk Installer proof:** `install confirm` to blank 2nd disk → cold-boot `target.img` standalone
 - **Real UEFI boot proof (`edk2-ovmf`):** `build/rattus-os-hybrid.img` → `BOOTX64.EFI` → Blood kernel + `HELLO.BIN` + `10EC:8139`
 

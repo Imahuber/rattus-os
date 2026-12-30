@@ -283,7 +283,7 @@ def main():
                 time.sleep(0.25)
                 ser1 = q1.read_serial()
 
-                assert "Rattus OS 5.0" in ser1
+                assert "Rattus OS 5.1" in ser1
                 assert "RattusFS v1" in ser1 and "ATA PIO" in ser1
                 for tname in ("compositor", "shell", "sysmon", "bg_worker", "idle"):
                     assert tname in ser1
@@ -305,8 +305,8 @@ def main():
                 assert "CORE:OK" in ser1 and "HELLO.BIN:OK" in ser1
                 print("[PASS] Stage 10B Rattus Shield: FW:ON + SYSCALL:GUARDED + FNV-1a CORE/HELLO.BIN OK")
 
-                assert "200 OK" in ser1 and "Rattus HTTP Live OK" in ser1 and "<h1>" not in ser1
-                print(f"[PASS] Stage 10A Live HTTP/1.0 Fetch: 10.0.2.2:{http_port} -> Rattus HTTP Live OK (HTML stripped)")
+                assert "200 OK" in ser1 and "Rattus HTTP Live OK" in ser1 and "TCP/IP verified" in ser1 and "OKTCP/IP" not in ser1 and "<h1>" not in ser1
+                print(f"[PASS] Stage 10A/11A Live HTTP/1.0 Fetch: 10.0.2.2:{http_port} -> cleanly separated lines")
 
                 assert "Wrote PERSIST.TXT" in ser1 and "Synced" in ser1
             finally:
@@ -343,31 +343,33 @@ def main():
                 shot.save(SCREENSHOT_V5)
                 print(f"[PASS] Captured {SCREENSHOT_V5} ({shot.size[0]}x{shot.size[1]})")
 
-                # Settings Theme + Sound persistence test
+                # Settings Theme + Horizon Pattern + Sound persistence test
                 plat_px = shot.getpixel((5, 5))
                 q2.click(582, 16)   # Open Settings
                 time.sleep(0.15)
                 q2.click(401, 167)  # Amber theme (2)
                 time.sleep(0.12)
+                q2.click(497, 229)  # Horizon pattern (3)
+                time.sleep(0.12)
                 q2.click(456, 314)  # Toggle Sound: ON -> OFF (0)
                 time.sleep(0.12)
-                q2.click(499, 229)  # [Save] -> THEME.CFG = "200"
+                q2.click(502, 199)  # [Save] -> THEME.CFG = "230"
                 time.sleep(0.25)
                 amber_px = q2.screendump(tmp / "amber.ppm").getpixel((5, 5))
                 assert amber_px != plat_px
             finally:
                 q2.shutdown()
 
-            # 5. Cold-boot #3: verify THEME.CFG=200 (Amber + Sound OFF) persisted!
+            # 5. Cold-boot #3: verify THEME.CFG=230 (Amber + Horizon + Sound OFF) persisted!
             q3 = QemuSession(pimg, 64, tmp, "boot3")
             try:
                 q3.start()
                 q3.send_text("cat THEME.CFG\n")
                 time.sleep(0.25)
                 ser3 = q3.read_serial()
-                assert "200" in ser3, f"THEME.CFG did not persist '200':\n{ser3}"
+                assert "230" in ser3, f"THEME.CFG did not persist '230':\n{ser3}"
                 assert q3.screendump(tmp / "b3.ppm").getpixel((5, 5)) == amber_px
-                print("[PASS] Stage 10C Settings+Sound Persistence: THEME.CFG=200 (Amber + Sound OFF)")
+                print("[PASS] Stage 10C/11A Settings+Horizon+Sound Persistence: THEME.CFG=230")
             finally:
                 q3.shutdown()
 
@@ -392,7 +394,7 @@ def main():
                 qt.send_text("ver\nls\n")
                 time.sleep(0.25)
                 sert = qt.read_serial()
-                assert "Rattus OS 5.0" in sert and "HELLO.BIN" in sert
+                assert "Rattus OS 5.1" in sert and "HELLO.BIN" in sert
                 print("[PASS] Stage 9 Disk Installer Proof: target.img cold-booted standalone")
             finally:
                 qt.shutdown()
@@ -406,7 +408,7 @@ def main():
                 qu.send_text("ver\nls\nlspci\n")
                 time.sleep(0.4)
                 seru = qu.read_serial()
-                assert "Rattus OS 5.0" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
+                assert "Rattus OS 5.1" in seru and "HELLO.BIN" in seru and "10EC:8139" in seru
                 print("[PASS] Stage 9 Real UEFI Boot Proof (edk2-ovmf): BOOTX64.EFI -> Blood kernel OK!")
             finally:
                 qu.shutdown()
