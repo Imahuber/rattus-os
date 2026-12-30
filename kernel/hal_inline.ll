@@ -59,6 +59,26 @@ define available_externally void @hal_outb(i16 zeroext %port, i8 zeroext %v) alw
   ret void
 }
 
+define available_externally zeroext i16 @hal_inw(i16 zeroext %port) alwaysinline nounwind {
+  %v = call i16 asm sideeffect "inw $1, $0", "={ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 %port)
+  ret i16 %v
+}
+
+define available_externally void @hal_outw(i16 zeroext %port, i16 zeroext %v) alwaysinline nounwind {
+  call void asm sideeffect "outw $0, $1", "{ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 %v, i16 %port)
+  ret void
+}
+
+define available_externally i32 @hal_inl(i16 zeroext %port) alwaysinline nounwind {
+  %v = call i32 asm sideeffect "inl $1, $0", "={eax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 %port)
+  ret i32 %v
+}
+
+define available_externally void @hal_outl(i16 zeroext %port, i32 %v) alwaysinline nounwind {
+  call void asm sideeffect "outl $0, $1", "{eax},N{dx},~{dirflag},~{fpsr},~{flags}"(i32 %v, i16 %port)
+  ret void
+}
+
 define available_externally void @hal_pause() alwaysinline nounwind {
   call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
   ret void

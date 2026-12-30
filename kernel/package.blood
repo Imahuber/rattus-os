@@ -17,6 +17,10 @@ Package {
             "hal_vw64",
             "hal_inb",
             "hal_outb",
+            "hal_inw",
+            "hal_outw",
+            "hal_inl",
+            "hal_outl",
             "hal_pause",
             "hal_hlt_wait",
             "hal_halt",
@@ -35,6 +39,9 @@ Package {
             "hal_str_ptr",
             "hal_irq_init",
             "hal_syscall",
+            "hal_exec_user",
+            "hal_hello_ptr",
+            "hal_hello_len",
             "hal_ata_read",
             "hal_ata_write"
         ]

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Rattus OS 2.0 Automated Ruthless QA Judge (Stage 6 & Stage 7)."""
-import os
+"""Rattus OS 3.0 Automated Ruthless QA Judge (Stages 6, 7 & 8)."""
 import re
 import shutil
 import socket
@@ -15,7 +14,7 @@ REPO = Path(__file__).resolve().parent.parent
 IMG = REPO / "build" / "rattus-os.img"
 CORE = REPO / "build" / "rattus-os-core.bin"
 MBR = REPO / "build" / "mbr.bin"
-SCREENSHOT_V2 = REPO / "docs" / "screenshot_v2.png"
+SCREENSHOT_V3 = REPO / "docs" / "screenshot_v3.png"
 
 KOLIBRI_BYTES = 1_474_560
 MAX_CORE_BYTES = 24_576
@@ -52,6 +51,7 @@ class QemuSession:
             "qemu-system-x86_64",
             "-m", f"{self.ram_mb}M",
             "-drive", f"format=raw,file={self.img_path},cache=writethrough",
+            "-nic", "user,model=rtl8139",
             "-display", "none",
             "-serial", f"file:{self.serial_log}",
             "-monitor", f"unix:{self.mon_sock},server,nowait",
@@ -67,7 +67,6 @@ class QemuSession:
         self.sock.settimeout(3.0)
         self.sock.connect(str(self.mon_sock))
         self._drain()
-        # Wait for boot banner
         for _ in range(100):
             txt = self.read_serial()
             if "Type 'help' for commands." in txt:
@@ -198,7 +197,7 @@ def check_exceptions(int_log: Path, serial_txt: str, label: str):
 
 
 def main():
-    print("=== RATTUS OS 2.0 AUTOMATED JUDGE ===")
+    print("=== RATTUS OS 3.0 AUTOMATED JUDGE (STAGES 6, 7 & 8) ===")
 
     # 1. Size Audit
     assert MBR.stat().st_size == 512, f"MBR must be 512 B, got {MBR.stat().st_size}"
@@ -231,23 +230,36 @@ def main():
             finally:
                 q.shutdown()
 
-        # 3. Multitasking, IRQ Tick Advancement & Shell Test
+        # 3. Multitasking, IRQs, Stage 8A (HELLO.BIN), Stage 8B (PCI + RTL8139 + ping), Persistence Boot #1
         pimg = tmp / "persist.img"
         shutil.copy2(IMG, pimg)
         q1 = QemuSession(pimg, 64, tmp, "boot1", log_int=False)
         try:
             q1.start()
-            q1.send_text("ver\ncpu\ndf\nls\nps\nuptime\n")
+            q1.send_text("ver\ndf\nls\nps\n")
+            time.sleep(1.1)
+            q1.send_text("ps\n")
+            time.sleep(0.25)
+            # Stage 8A: hexdump + run HELLO.BIN
+            q1.send_text("hexdump HELLO.BIN\n")
+            time.sleep(0.25)
+            q1.send_text("run HELLO.BIN\n")
+            time.sleep(0.35)
+            # Stage 8B: lspci + net + ping 10.0.2.2
+            q1.send_text("lspci\n")
+            time.sleep(0.3)
+            q1.send_text("net\n")
+            time.sleep(0.25)
+            q1.send_text("ping 10.0.2.2\n")
             time.sleep(1.2)
-            q1.send_text("uptime\nps\n")
-            time.sleep(0.3)
-            # 4. Persistence Boot #1: write & sync PERSIST.TXT
+            # Stage 7: Persistence write + sync
             q1.send_text("write PERSIST.TXT SURVIVED_REBOOT\n")
-            time.sleep(0.3)
+            time.sleep(0.25)
             q1.send_text("sync\n")
-            time.sleep(0.3)
+            time.sleep(0.25)
             ser1 = q1.read_serial()
-            assert "Rattus OS 2.0" in ser1, "Missing v2.0 banner"
+
+            assert "Rattus OS 3.0" in ser1, "Missing v3.0 banner"
             assert "RattusFS v1" in ser1 and "ATA PIO" in ser1, f"df missing RattusFS/ATA PIO:\n{ser1}"
             for tname in ("compositor", "shell", "sysmon", "bg_worker", "idle"):
                 assert tname in ser1, f"ps missing task {tname}:\n{ser1}"
@@ -255,13 +267,23 @@ def main():
             assert len(irq0_vals) >= 2 and irq0_vals[-1] > irq0_vals[0], f"IRQ0 ticks did not advance: {irq0_vals}"
             sys_vals = [int(m) for m in re.findall(r"SYS=(\d+)", ser1)]
             assert sys_vals and sys_vals[-1] > 0, f"int 0x80 syscalls did not run: {sys_vals}"
-            assert "Wrote PERSIST.TXT" in ser1, f"write PERSIST.TXT failed:\n{ser1}"
-            assert "Synced" in ser1, f"sync failed:\n{ser1}"
             print(f"[PASS] Multitasking & IRQs: IRQ0 {irq0_vals[0]} -> {irq0_vals[-1]}, SYS={sys_vals[-1]}")
+
+            assert "HELLO.BIN" in ser1 and "Hello from HELLO.BIN" in ser1 and "[EXIT 0]" in ser1, (
+                f"Stage 8A run HELLO.BIN failed:\n{ser1}"
+            )
+            print("[PASS] Stage 8A External Binary: run HELLO.BIN -> Hello from HELLO.BIN ... [EXIT 0]")
+
+            assert "10EC:8139" in ser1 and "8086:" in ser1, f"Stage 8B lspci missing 10EC:8139 or 8086:\n{ser1}"
+            assert re.search(r"MAC:\s+[0-9A-F]{2}(:[0-9A-F]{2}){5}", ser1), f"Stage 8B net missing MAC:\n{ser1}"
+            assert "64 bytes from 10.0.2.2: icmp_seq=1" in ser1, f"Stage 8B ping 10.0.2.2 failed:\n{ser1}"
+            print("[PASS] Stage 8B PCI & Networking: lspci (10EC:8139) + MAC + live ping 10.0.2.2 OK")
+
+            assert "Wrote PERSIST.TXT" in ser1 and "Synced" in ser1, f"write/sync failed:\n{ser1}"
         finally:
             q1.shutdown()
 
-        # 5. Persistence Boot #2 + GUI / Mouse / Calc / Notepad / Files / Drag / Screenshot
+        # 4. Persistence Boot #2 + GUI / Mouse / Calc / Notepad / Files / Drag / Screenshot v3
         q2 = QemuSession(pimg, 64, tmp, "boot2", log_int=False)
         try:
             q2.start()
@@ -271,31 +293,29 @@ def main():
             assert "SURVIVED_REBOOT" in ser2, f"REBOOT PERSISTENCE FAILED! Boot #2 serial:\n{ser2}"
             print("[PASS] Two-Boot Reboot Persistence: PERSIST.TXT -> SURVIVED_REBOOT")
 
-            # Calc GUI click test: 9 * 9 = 81, then / 0 = ERR: DIV/0
             q2.home_cursor()
-            # Calc window is at (488, 288, 296, 296). Button (r,c) center = (488+12+c*68+31, 288+90+r*48+20)
+            # Calc window is at (490, 286, 296, 302). Button (r,c) center = (490+12+c*68+31, 286+90+r*48+20)
             def calc_btn(r, c):
-                q2.click(531 + c * 68, 398 + r * 48)
+                q2.click(533 + c * 68, 396 + r * 48)
 
             calc_btn(0, 2)  # 9
             calc_btn(1, 3)  # *
             calc_btn(0, 2)  # 9
             calc_btn(3, 2)  # =
             img_81 = q2.screendump(tmp / "calc_81.ppm")
-            # Check emerald green (#4ADE80 = 74,222,128) in Calc LCD rect
-            lcd = img_81.crop((500, 326, 772, 368))
-            green_px = sum(1 for r, g, b in lcd.getdata() if g > 190 and r < 110)
-            assert green_px > 20, f"Calc 9*9=81 green LCD pixels too low ({green_px})"
+            lcd = img_81.crop((502, 324, 774, 366))
+            sage_px = sum(1 for r, g, b in lcd.get_flattened_data() if g > 160 and r < 140)
+            assert sage_px > 20, f"Calc 9*9=81 phosphor-sage LCD pixels too low ({sage_px})"
 
             calc_btn(0, 3)  # /
             calc_btn(3, 1)  # 0
             calc_btn(3, 2)  # =
             img_div0 = q2.screendump(tmp / "calc_div0.ppm")
-            lcd2 = img_div0.crop((500, 326, 772, 368))
-            red_px = sum(1 for r, g, b in lcd2.getdata() if r > 200 and g < 100)
+            lcd2 = img_div0.crop((502, 324, 774, 366))
+            red_px = sum(1 for r, g, b in lcd2.get_flattened_data() if r > 150 and g < 90)
             assert red_px > 20, f"Calc /0=ERR: DIV/0 red LCD pixels too low ({red_px})"
 
-            # Reset Calc back to clean 9*9=81 for showcase screenshot
+            # Reset Calc to clean 9*9=81
             calc_btn(3, 0)  # C
             calc_btn(0, 2)  # 9
             calc_btn(1, 3)  # *
@@ -303,44 +323,50 @@ def main():
             calc_btn(3, 2)  # =
             print("[PASS] GUI Calc Mouse Test: 9*9=81 & /0=ERR: DIV/0 verified")
 
-            # Notepad GUI test: open, type, [Save]
+            # Notepad GUI test: open, type, [Save], then close [x]
             q2.click(229, 16)  # Notepad taskbar button
             q2.send_text("PERSISTED FROM NOTEPAD")
-            q2.click(162, 116)  # [Save] button inside Notepad (124+38, 72+44)
+            q2.click(162, 116)  # [Save] inside Notepad (124+38, 72+44)
             time.sleep(0.25)
+            q2.click(589, 86)   # Notepad [x] close (124+480-15, 72+14)
+            time.sleep(0.15)
 
-            # Files manager test: open, verify [DISK] badge, drag titlebar
-            q2.click(448, 16)  # Files taskbar button
-            img_files_before = q2.screendump(tmp / "files_before.ppm")
-            files_crop = img_files_before.crop((64, 76, 484, 488))
-            disk_green = sum(1 for r, g, b in files_crop.getdata() if g > 190 and r < 110)
-            assert disk_green > 40, f"Files [DISK] badge emerald pixels too low ({disk_green})"
+            # Files manager test: verify [DISK] forest-green badges, drag titlebar, drag back
+            files_before = q2.screendump(tmp / "files_before.ppm")
+            files_crop = files_before.crop((14, 388, 478, 588))
+            disk_green = sum(1 for r, g, b in files_crop.get_flattened_data() if g > 100 and r < 70 and b < 100)
+            assert disk_green > 40, f"Files [DISK] badge forest-green pixels too low ({disk_green})"
 
-            # Drag Files titlebar (+100, +40)
-            q2.drag(180, 90, 280, 130)
-            img_files_after = q2.screendump(tmp / "files_after.ppm")
+            q2.drag(160, 400, 240, 340)
+            files_after = q2.screendump(tmp / "files_after.ppm")
             diff_px = sum(
-                1 for p1, p2 in zip(img_files_before.getdata(), img_files_after.getdata())
+                1 for p1, p2 in zip(files_before.get_flattened_data(), files_after.get_flattened_data())
                 if p1 != p2
             )
             assert diff_px > 5000, f"Files window drag diff too small ({diff_px} px)"
+            q2.drag(240, 340, 160, 400)
             print(f"[PASS] GUI Files Manager & Drag Test: [DISK] green={disk_green} px, drag diff={diff_px} px")
 
-            # Capture clean showcase screenshot (docs/screenshot_v2.png)
-            # Focus Shell briefly to show ps + df + cat PERSIST.TXT, then leave Files visible beside it
-            q2.click(154, 16)  # Shell taskbar button
-            q2.send_text("ps\n")
-            q2.send_text("df\n")
+            # Clean showcase screenshot (docs/screenshot_v3.png)
+            q2.click(154, 16)  # Focus Shell
+            q2.send_text("cls\n")
+            time.sleep(0.15)
+            q2.send_text("lspci\n")
             time.sleep(0.25)
-            q2.click(448, 16)  # Files window on top (dragged to 164, 116)
-            time.sleep(0.2)
+            q2.send_text("run HELLO.BIN\n")
+            time.sleep(0.25)
+            q2.send_text("ping 10.0.2.2\n")
+            time.sleep(0.9)
             shot = q2.screendump(tmp / "final.ppm")
-            shot.save(SCREENSHOT_V2)
-            print(f"[PASS] Captured {SCREENSHOT_V2} ({shot.size[0]}x{shot.size[1]})")
+            shot.save(SCREENSHOT_V3)
+            # Ensure zero old Tailwind neon cyan (#38BDF8) pixels remain!
+            cyan_px = sum(1 for r, g, b in shot.get_flattened_data() if r == 0x38 and g == 0xBD and b == 0xF8)
+            assert cyan_px == 0, f"Found {cyan_px} legacy neon-cyan (#38BDF8) pixels in screenshot_v3.png!"
+            print(f"[PASS] Captured {SCREENSHOT_V3} ({shot.size[0]}x{shot.size[1]}, 0 neon-cyan pixels)")
         finally:
             q2.shutdown()
 
-        # 6. Persistence Boot #3: verify Notepad [Save] survived full reboot!
+        # 5. Persistence Boot #3: verify Notepad [Save] survived full reboot!
         q3 = QemuSession(pimg, 64, tmp, "boot3", log_int=False)
         try:
             q3.start()
@@ -352,7 +378,7 @@ def main():
         finally:
             q3.shutdown()
 
-    print("\n=== ALL RATTUS OS 2.0 JUDGE CHECKS PASSED ===")
+    print("\n=== ALL RATTUS OS 3.0 JUDGE CHECKS PASSED ===")
 
 
 if __name__ == "__main__":

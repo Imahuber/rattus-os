@@ -14,6 +14,10 @@ extern service Hal {
     fn vw64(addr: u64, v: u64) = "hal_vw64"
     fn inb(port: u16) -> u8 = "hal_inb"
     fn outb(port: u16, v: u8) = "hal_outb"
+    fn inw(port: u16) -> u16 = "hal_inw"
+    fn outw(port: u16, v: u16) = "hal_outw"
+    fn inl(port: u16) -> u32 = "hal_inl"
+    fn outl(port: u16, v: u32) = "hal_outl"
     fn pause() = "hal_pause"
     fn hlt_wait() = "hal_hlt_wait"
     fn halt() = "hal_halt"
@@ -32,6 +36,9 @@ extern service Hal {
     fn str_ptr(id: u32) -> u64 = "hal_str_ptr"
     fn irq_init() = "hal_irq_init"
     fn syscall(num: u64, a1: u64, a2: u64, a3: u64) -> u64 = "hal_syscall"
+    fn exec_user(entry: u64) -> u64 = "hal_exec_user"
+    fn hello_ptr() -> u64 = "hal_hello_ptr"
+    fn hello_len() -> u32 = "hal_hello_len"
     fn ata_read(lba: u32, buf: u64) -> u32 = "hal_ata_read"
     fn ata_write(lba: u32, buf: u64) -> u32 = "hal_ata_write"
 }
@@ -219,12 +226,28 @@ fn buf_i64(val: i64) needs { Hal } {
 }
 
 @overflow(wrap)
+fn buf_hex_nib(nib: u8) needs { Hal } {
+    let n = nib & 15
+    buf_ch(if n < 10 { 48 + n } else { 55 + n })
+}
+
+@overflow(wrap)
+fn buf_hex8(v: u8) needs { Hal } {
+    buf_hex_nib(v >> 4)
+    buf_hex_nib(v)
+}
+
+@overflow(wrap)
+fn buf_hex16(v: u16) needs { Hal } {
+    buf_hex8((v >> 8).to_u8())
+    buf_hex8(v.to_u8())
+}
+
+@overflow(wrap)
 fn buf_hex32(val: u32) needs { Hal } {
     let s: i32 = 28
     while s >= 0 {
-        let nib = ((val >> s.to_u32()) & 15).to_u8()
-        let ch: u8 = if nib < 10 { 48 + nib } else { 55 + nib }
-        buf_ch(ch)
+        buf_hex_nib((val >> s.to_u32()).to_u8())
         s -= 4
     }
 }
@@ -296,9 +319,20 @@ fn draw_buf(x0: i32, y0: i32, pal_idx: u32, max_chars: i32) -> i32 needs { Hal }
 }
 
 @overflow(wrap)
+fn draw_bevel(x: i32, y: i32, w: i32, h: i32, pressed: u32) needs { Hal } {
+    let tl: u32 = if pressed != 0 { 8 } else { 16 }
+    let br: u32 = if pressed != 0 { 16 } else { 8 }
+    Hal.fill_rect(x, y, w, 1, tl)
+    Hal.fill_rect(x, y, 1, h, tl)
+    Hal.fill_rect(x, y + h - 1, w, 1, br)
+    Hal.fill_rect(x + w - 1, y, 1, h, br)
+}
+
+@overflow(wrap)
 fn draw_btn(x: i32, y: i32, w: i32, h: i32, bg: u32, bd: u32, str_id: u32, fg: u32) needs { Hal } {
     Hal.fill_rect(x, y, w, h, bg)
-    draw_border(x, y, w, h, bd)
+    draw_bevel(x, y, w, h, if bg == 4 { 1 } else { 0 })
+    let _ = bd
     let _ = draw_str_id(x + 10, y + (h - 16) / 2, str_id, fg, 10)
 }
 
@@ -443,13 +477,20 @@ fn fs_sync() -> u32 needs { Hal } {
 }
 
 @overflow(wrap)
+fn fs_seed_defaults() needs { Hal } {
+    let rn = Hal.str_ptr(21)
+    let rc = Hal.str_ptr(22)
+    let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+    let hn = Hal.str_ptr(82)
+    let _ = fs_write(hn, 9, Hal.hello_ptr(), Hal.hello_len())
+}
+
+@overflow(wrap)
 fn fs_boot_load() needs { Hal } {
     let ok = Hal.ata_read(63, 0x20A000)
     if ok == 0 {
         st_w32(80, 0)
-        let rn = Hal.str_ptr(21)
-        let rc = Hal.str_ptr(22)
-        let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+        fs_seed_defaults()
         return
     }
     st_w32(80, 1)
@@ -460,11 +501,13 @@ fn fs_boot_load() needs { Hal } {
             let _ = Hal.ata_read(64 + sec, 0x210000 + sec.to_u64() * 512)
             sec += 1
         }
+        // Ensure HELLO.BIN exists even on disks formatted by v2.0
+        if fs_find(Hal.str_ptr(82), 9) < 0 {
+            let _ = fs_write(Hal.str_ptr(82), 9, Hal.hello_ptr(), Hal.hello_len())
+        }
     } else {
         st_w32(84, 0)
-        let rn = Hal.str_ptr(21)
-        let rc = Hal.str_ptr(22)
-        let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+        fs_seed_defaults()
         let _ = fs_sync()
     }
 }
@@ -546,8 +589,331 @@ fn fs_remove(name_ptr: u64, name_len: u32) -> u32 needs { Hal } {
 }
 
 // ============================================================================
-// Multitasking Task Table & Cooperative/Tick Scheduler (0x207000)
+// Stage 8B: PCI Config Space Scanner + RTL8139 NIC + ARP / IPv4 / ICMP Stack
 // ============================================================================
+
+@overflow(wrap)
+fn pci_cfg_addr(bus: u32, dev: u32, fn_id: u32, reg: u32) -> u32 {
+    0x80000000 | (bus << 16) | (dev << 11) | (fn_id << 8) | (reg & 0xFC)
+}
+
+@overflow(wrap)
+fn pci_read32(bus: u32, dev: u32, fn_id: u32, reg: u32) -> u32 needs { Hal } {
+    Hal.outl(0xCF8, pci_cfg_addr(bus, dev, fn_id, reg))
+    Hal.inl(0xCFC)
+}
+
+@overflow(wrap)
+fn pci_write32(bus: u32, dev: u32, fn_id: u32, reg: u32, val: u32) needs { Hal } {
+    Hal.outl(0xCF8, pci_cfg_addr(bus, dev, fn_id, reg))
+    Hal.outl(0xCFC, val)
+}
+
+@overflow(wrap)
+fn net_r32(off: u64) -> u32 needs { Hal } { Hal.r32(0x256000 + off) }
+@overflow(wrap)
+fn net_w32(off: u64, v: u32) needs { Hal } { Hal.w32(0x256000 + off, v) }
+
+@overflow(wrap)
+fn buf_mac(addr: u64) needs { Hal } {
+    let i: u64 = 0
+    while i < 6 {
+        if i > 0 { buf_ch(58) }
+        buf_hex8(Hal.r8(addr + i))
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn buf_ip(ip: u32) needs { Hal } {
+    buf_u64(((ip >> 24) & 0xFF).to_u64())
+    buf_ch(46)
+    buf_u64(((ip >> 16) & 0xFF).to_u64())
+    buf_ch(46)
+    buf_u64(((ip >> 8) & 0xFF).to_u64())
+    buf_ch(46)
+    buf_u64((ip & 0xFF).to_u64())
+}
+
+@overflow(wrap)
+fn parse_ipv4(ptr: u64, len: u32) -> u32 needs { Hal } {
+    if len == 0 { return 0x0A000202 }
+    let ip: u32 = 0
+    let oct: u32 = 0
+    let cnt: u32 = 0
+    let i: u32 = 0
+    while i < len {
+        let c = Hal.r8(ptr + i.to_u64())
+        if c == 46 {
+            ip = (ip << 8) | (oct & 0xFF)
+            oct = 0
+            cnt += 1
+        } else if c >= 48 && c <= 57 {
+            oct = oct * 10 + (c - 48).to_u32()
+        } else {
+            break
+        }
+        i += 1
+    }
+    if cnt == 3 { (ip << 8) | (oct & 0xFF) } else { 0x0A000202 }
+}
+
+@overflow(wrap)
+fn net_cksum(addr: u64, len: u32) -> u16 needs { Hal } {
+    let sum: u32 = 0
+    let i: u32 = 0
+    while i + 1 < len {
+        let w = (Hal.r8(addr + i.to_u64()).to_u32() << 8) | Hal.r8(addr + i.to_u64() + 1).to_u32()
+        sum += w
+        i += 2
+    }
+    if i < len {
+        sum += Hal.r8(addr + i.to_u64()).to_u32() << 8
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    ((sum ^ 0xFFFF) & 0xFFFF).to_u16()
+}
+
+@overflow(wrap)
+fn rtl_init() needs { Hal } {
+    let dev: u32 = 0
+    while dev < 32 {
+        let fn_id: u32 = 0
+        while fn_id < 8 {
+            let id = pci_read32(0, dev, fn_id, 0)
+            if id == 0x813910EC {
+                let bar0 = pci_read32(0, dev, fn_id, 0x10)
+                let io = bar0 & 0xFFFFFFFC
+                let cmd = pci_read32(0, dev, fn_id, 0x04)
+                pci_write32(0, dev, fn_id, 0x04, cmd | 0x05)
+
+                let iob = io.to_u16()
+                Hal.outb(iob + 0x52, 0x00)          // Power on
+                Hal.outb(iob + 0x37, 0x10)          // Software reset
+                let t: u32 = 0
+                while t < 100000 && (Hal.inb(iob + 0x37) & 0x10) != 0 {
+                    Hal.pause()
+                    t += 1
+                }
+                Hal.outl(iob + 0x30, 0x250000)      // RBSTART
+                Hal.outw(iob + 0x3C, 0x0000)        // IMR = 0 (polled)
+                Hal.outw(iob + 0x3E, 0xFFFF)        // Clear ISR
+                Hal.outl(iob + 0x44, 0x0000008F)    // RCR: accept all + WRAP
+                Hal.outl(iob + 0x40, 0x03000700)    // TCR: standard DMA burst
+                Hal.outb(iob + 0x37, 0x0C)          // Enable RX + TX
+
+                let m: u16 = 0
+                while m < 6 {
+                    Hal.w8(0x256008 + m.to_u64(), Hal.inb(iob + m))
+                    m += 1
+                }
+                net_w32(0, 1)
+                net_w32(4, io)
+                net_w32(16, 0)
+                net_w32(20, 0)
+                net_w32(60, dev)
+                net_w32(64, fn_id)
+                net_w32(68, 0x0A000202)
+                return
+            }
+            if fn_id == 0 && (pci_read32(0, dev, 0, 0x0C) & 0x00800000) == 0 {
+                break
+            }
+            fn_id += 1
+        }
+        dev += 1
+    }
+}
+
+@overflow(wrap)
+fn rtl_send(src: u64, len: u32) needs { Hal } {
+    if net_r32(0) == 0 { return }
+    let iob = net_r32(4).to_u16()
+    let cur = net_r32(20) & 3
+    let dst = 0x254000 + cur.to_u64() * 2048
+    let tx_len = if len < 60 { 60 } else { len }
+    let i: u32 = 0
+    while i < tx_len {
+        let b: u8 = if i < len { Hal.r8(src + i.to_u64()) } else { 0 }
+        Hal.w8(dst + i.to_u64(), b)
+        i += 1
+    }
+    let reg_tsad = iob + (0x20 + cur * 4).to_u16()
+    let reg_tsd = iob + (0x10 + cur * 4).to_u16()
+    Hal.outl(reg_tsad, dst.to_u32())
+    Hal.outl(reg_tsd, tx_len)
+    net_w32(20, (cur + 1) & 3)
+    net_w32(28, net_r32(28) + 1)
+}
+
+@overflow(wrap)
+fn net_send_arp_req(tip: u32) needs { Hal } {
+    let f: u64 = 0x256200
+    let i: u64 = 0
+    while i < 6 {
+        Hal.w8(f + i, 0xFF)
+        Hal.w8(f + 6 + i, Hal.r8(0x256008 + i))
+        Hal.w8(f + 22 + i, Hal.r8(0x256008 + i))
+        Hal.w8(f + 32 + i, 0)
+        i += 1
+    }
+    Hal.w8(f + 12, 0x08)
+    Hal.w8(f + 13, 0x06)
+    Hal.w8(f + 14, 0x00)
+    Hal.w8(f + 15, 0x01)
+    Hal.w8(f + 16, 0x08)
+    Hal.w8(f + 17, 0x00)
+    Hal.w8(f + 18, 6)
+    Hal.w8(f + 19, 4)
+    Hal.w8(f + 20, 0x00)
+    Hal.w8(f + 21, 0x01)   // ARP request
+    // SPA = 10.0.2.15
+    Hal.w8(f + 28, 10)
+    Hal.w8(f + 29, 0)
+    Hal.w8(f + 30, 2)
+    Hal.w8(f + 31, 15)
+    // TPA = tip
+    Hal.w8(f + 38, ((tip >> 24) & 0xFF).to_u8())
+    Hal.w8(f + 39, ((tip >> 16) & 0xFF).to_u8())
+    Hal.w8(f + 40, ((tip >> 8) & 0xFF).to_u8())
+    Hal.w8(f + 41, (tip & 0xFF).to_u8())
+    rtl_send(f, 42)
+}
+
+@overflow(wrap)
+fn net_send_icmp_req(tip: u32, seq: u16) needs { Hal } {
+    let f: u64 = 0x256200
+    let i: u64 = 0
+    while i < 6 {
+        Hal.w8(f + i, Hal.r8(0x256024 + i))      // dst = gw_mac
+        Hal.w8(f + 6 + i, Hal.r8(0x256008 + i))  // src = our mac
+        i += 1
+    }
+    Hal.w8(f + 12, 0x08)
+    Hal.w8(f + 13, 0x00)
+    // IPv4 header (20 bytes @ f+14)
+    Hal.w8(f + 14, 0x45)
+    Hal.w8(f + 15, 0x00)
+    Hal.w8(f + 16, 0x00)
+    Hal.w8(f + 17, 60)       // total len = 20 IP + 8 ICMP + 32 data = 60
+    Hal.w8(f + 18, 0x52)
+    Hal.w8(f + 19, seq.to_u8())
+    Hal.w8(f + 20, 0x00)
+    Hal.w8(f + 21, 0x00)
+    Hal.w8(f + 22, 64)       // TTL
+    Hal.w8(f + 23, 1)        // ICMP
+    Hal.w8(f + 24, 0)
+    Hal.w8(f + 25, 0)
+    Hal.w8(f + 26, 10)
+    Hal.w8(f + 27, 0)
+    Hal.w8(f + 28, 2)
+    Hal.w8(f + 29, 15)
+    Hal.w8(f + 30, ((tip >> 24) & 0xFF).to_u8())
+    Hal.w8(f + 31, ((tip >> 16) & 0xFF).to_u8())
+    Hal.w8(f + 32, ((tip >> 8) & 0xFF).to_u8())
+    Hal.w8(f + 33, (tip & 0xFF).to_u8())
+    let ipcs = net_cksum(f + 14, 20)
+    Hal.w8(f + 24, (ipcs >> 8).to_u8())
+    Hal.w8(f + 25, ipcs.to_u8())
+    // ICMP Echo Request (40 bytes @ f+34)
+    Hal.w8(f + 34, 8)        // type = Echo Request
+    Hal.w8(f + 35, 0)        // code = 0
+    Hal.w8(f + 36, 0)
+    Hal.w8(f + 37, 0)
+    Hal.w8(f + 38, 0x52)     // id = "RT"
+    Hal.w8(f + 39, 0x54)
+    Hal.w8(f + 40, (seq >> 8).to_u8())
+    Hal.w8(f + 41, seq.to_u8())
+    let d: u64 = 0
+    while d < 32 {
+        Hal.w8(f + 42 + d, (65 + d).to_u8())
+        d += 1
+    }
+    let iccs = net_cksum(f + 34, 40)
+    Hal.w8(f + 36, (iccs >> 8).to_u8())
+    Hal.w8(f + 37, iccs.to_u8())
+    rtl_send(f, 74)
+}
+
+@overflow(wrap)
+fn rtl_poll_rx() -> u32 needs { Hal } {
+    if net_r32(0) == 0 { return 0 }
+    let iob = net_r32(4).to_u16()
+    if (Hal.inb(iob + 0x37) & 1) != 0 { return 0 }
+
+    let off = net_r32(16)
+    let hdr = Hal.vr32(0x250000 + off.to_u64())
+    let pkt_len = hdr >> 16
+    let pkt = 0x250000 + off.to_u64() + 4
+
+    if pkt_len >= 42 {
+        let eth_hi = Hal.vr8(pkt + 12).to_u32()
+        let eth_lo = Hal.vr8(pkt + 13).to_u32()
+        let etype = (eth_hi << 8) | eth_lo
+
+        if etype == 0x0806 {
+            let op = (Hal.vr8(pkt + 20).to_u32() << 8) | Hal.vr8(pkt + 21).to_u32()
+            if op == 2 {
+                let m: u64 = 0
+                while m < 6 {
+                    Hal.w8(0x256024 + m, Hal.vr8(pkt + 22 + m))
+                    m += 1
+                }
+                net_w32(32, 1)
+            } else if op == 1 {
+                // Answer ARP requests for 10.0.2.15
+                if Hal.vr8(pkt + 38) == 10 && Hal.vr8(pkt + 39) == 0 && Hal.vr8(pkt + 40) == 2 && Hal.vr8(pkt + 41) == 15 {
+                    let rf: u64 = 0x256280
+                    let m: u64 = 0
+                    while m < 6 {
+                        Hal.w8(rf + m, Hal.vr8(pkt + 6 + m))
+                        Hal.w8(rf + 6 + m, Hal.r8(0x256008 + m))
+                        Hal.w8(rf + 22 + m, Hal.r8(0x256008 + m))
+                        Hal.w8(rf + 32 + m, Hal.vr8(pkt + 22 + m))
+                        m += 1
+                    }
+                    Hal.w8(rf + 12, 0x08)
+                    Hal.w8(rf + 13, 0x06)
+                    Hal.w8(rf + 14, 0x00)
+                    Hal.w8(rf + 15, 0x01)
+                    Hal.w8(rf + 16, 0x08)
+                    Hal.w8(rf + 17, 0x00)
+                    Hal.w8(rf + 18, 6)
+                    Hal.w8(rf + 19, 4)
+                    Hal.w8(rf + 20, 0x00)
+                    Hal.w8(rf + 21, 0x02)
+                    Hal.w8(rf + 28, 10)
+                    Hal.w8(rf + 29, 0)
+                    Hal.w8(rf + 30, 2)
+                    Hal.w8(rf + 31, 15)
+                    let k: u64 = 0
+                    while k < 4 {
+                        Hal.w8(rf + 38 + k, Hal.vr8(pkt + 28 + k))
+                        k += 1
+                    }
+                    rtl_send(rf, 42)
+                }
+            }
+        } else if etype == 0x0800 && Hal.vr8(pkt + 23) == 1 {
+            // IPv4 + ICMP Echo Reply (type=0, id=0x5254)
+            if Hal.vr8(pkt + 34) == 0 && Hal.vr8(pkt + 38) == 0x52 && Hal.vr8(pkt + 39) == 0x54 {
+                net_w32(52, Hal.vr8(pkt + 22).to_u32())
+                net_w32(48, (Hal.vr8(pkt + 40).to_u32() << 8) | Hal.vr8(pkt + 41).to_u32())
+                net_w32(44, 1)
+            }
+        }
+    }
+
+    let next_off = (off + pkt_len + 4 + 3) & 0xFFFFFFFC
+    let wrap_off = if next_off >= 8192 { next_off - 8192 } else { next_off }
+    net_w32(16, wrap_off)
+    Hal.outw(iob + 0x38, ((wrap_off - 16) & 0xFFFF).to_u16())
+    Hal.outw(iob + 0x3E, 0x0005)
+    net_w32(24, net_r32(24) + 1)
+    1
+}
 
 @overflow(wrap)
 fn task_addr(slot: u32, off: u64) -> u64 { 0x207000 + slot.to_u64() * 64 + off }
@@ -718,12 +1084,12 @@ fn sh_exec_cmd() needs { Hal } {
 
     if tok1_len == 4 && tag == 0x48454C50 {
         // HELP
-        sh_push_id(7, 12)
-        sh_push_id(8, 12)
+        sh_push_id(7, 20)
+        sh_push_id(8, 20)
     } else if tok1_len == 3 && tag == 0x00564552 {
         // VER
-        sh_push_id(5, 9)
-        sh_push_id(35, 11)
+        sh_push_id(5, 21)
+        sh_push_id(35, 10)
     } else if tok1_len == 3 && tag == 0x004D454D {
         // MEM (real BIOS E820 map)
         let ram_mb = Hal.udiv(Hal.r64(0x5018), 1048576)
@@ -734,7 +1100,7 @@ fn sh_exec_cmd() needs { Hal } {
         buf_id(44)
         buf_u64(regs.to_u64())
         buf_id(26)
-        sh_push_buf(12)
+        sh_push_buf(20)
         let shown: u32 = 0
         let ei2: u32 = 0
         while ei2 < regs && shown < 4 {
@@ -746,7 +1112,7 @@ fn sh_exec_cmd() needs { Hal } {
                 buf_id(47)
                 buf_u64(Hal.udiv(Hal.r64(ea + 8), 1024))
                 buf_id(45)
-                sh_push_buf(11)
+                sh_push_buf(10)
                 shown += 1
             }
             ei2 += 1
@@ -756,11 +1122,179 @@ fn sh_exec_cmd() needs { Hal } {
         buf_reset()
         buf_id(13)
         buf_cstr(0x5060)
-        sh_push_buf(13)
+        sh_push_buf(21)
         buf_reset()
         buf_id(39)
         buf_cstr(0x5028)
         sh_push_buf(10)
+    } else if tok1_len == 3 && tag == 0x0052554E {
+        // RUN <file> (execute flat binary via int 0x80 syscalls)
+        if arg1_len == 0 {
+            sh_push_id(24, 21)
+        } else {
+            let slot = fs_find(0x202910 + arg1.to_u64(), arg1_len)
+            if slot < 0 {
+                sh_push_id(23, 14)
+            } else {
+                let base = fs_slot_addr(slot.to_u32())
+                let sz = Hal.r32(base + 20)
+                let i: u32 = 0
+                while i < sz && i < 65000 {
+                    Hal.w8(0x240000 + i.to_u64(), Hal.r8(base + 24 + i.to_u64()))
+                    i += 1
+                }
+                let rc = Hal.exec_user(0x240000)
+                let olen = Hal.vr32(0x230800)
+                if olen > 0 {
+                    sh_push_multiline(0x230000, olen, 20)
+                }
+                buf_reset()
+                buf_id(83)
+                buf_u64(rc)
+                buf_id(84)
+                sh_push_buf(21)
+            }
+        }
+    } else if tok1_len == 7 && tag == 0x48455844 {
+        // HEXDUMP <file>
+        if arg1_len == 0 {
+            sh_push_id(24, 21)
+        } else {
+            let slot = fs_find(0x202910 + arg1.to_u64(), arg1_len)
+            if slot < 0 {
+                sh_push_id(23, 14)
+            } else {
+                let base = fs_slot_addr(slot.to_u32())
+                let sz = Hal.r32(base + 20)
+                let off: u32 = 0
+                let rows: u32 = 0
+                while off < sz && rows < 10 {
+                    buf_reset()
+                    buf_hex16(off.to_u16())
+                    buf_ch(58)
+                    let c: u32 = 0
+                    while c < 8 && off + c < sz {
+                        buf_ch(32)
+                        buf_hex8(Hal.r8(base + 24 + (off + c).to_u64()))
+                        c += 1
+                    }
+                    sh_push_buf(10)
+                    off += 8
+                    rows += 1
+                }
+            }
+        }
+    } else if tok1_len == 5 && tag == 0x4C535043 {
+        // LSPCI (scan PCI bus 0)
+        let dev: u32 = 0
+        while dev < 32 {
+            let fn_id: u32 = 0
+            while fn_id < 8 {
+                let id = pci_read32(0, dev, fn_id, 0)
+                if id != 0xFFFFFFFF && id != 0 {
+                    let cls = pci_read32(0, dev, fn_id, 0x08) >> 16
+                    buf_reset()
+                    buf_id(105)
+                    buf_hex8(dev.to_u8())
+                    buf_ch(46)
+                    buf_hex_nib(fn_id.to_u8())
+                    buf_ch(32)
+                    buf_hex16((id & 0xFFFF).to_u16())
+                    buf_ch(58)
+                    buf_hex16((id >> 16).to_u16())
+                    buf_ch(32)
+                    buf_hex16(cls.to_u16())
+                    if id == 0x813910EC { buf_id(102) }
+                    sh_push_buf(if id == 0x813910EC { 20 } else { 10 })
+                }
+                if fn_id == 0 && (pci_read32(0, dev, 0, 0x0C) & 0x00800000) == 0 {
+                    break
+                }
+                fn_id += 1
+            }
+            dev += 1
+        }
+    } else if tok1_len == 3 && tag == 0x004E4554 {
+        // NET (RTL8139 status)
+        if net_r32(0) == 0 {
+            sh_push_id(85, 14)
+        } else {
+            buf_reset()
+            buf_id(86)
+            buf_hex8(net_r32(60).to_u8())
+            buf_ch(46)
+            buf_hex_nib(net_r32(64).to_u8())
+            buf_id(87)
+            buf_hex16(net_r32(4).to_u16())
+            buf_ch(41)
+            sh_push_buf(20)
+            buf_reset()
+            buf_id(88)
+            buf_mac(0x256008)
+            sh_push_buf(10)
+            sh_push_id(89, 10)
+            buf_reset()
+            buf_id(90)
+            buf_u64(net_r32(24).to_u64())
+            buf_id(91)
+            buf_u64(net_r32(28).to_u64())
+            buf_id(92)
+            sh_push_buf(21)
+        }
+    } else if tok1_len == 4 && tag == 0x50494E47 {
+        // PING [ip] (default 10.0.2.2)
+        if net_r32(0) == 0 {
+            sh_push_id(85, 14)
+        } else {
+            let tip = parse_ipv4(0x202910 + arg1.to_u64(), arg1_len)
+            net_w32(68, tip)
+            buf_reset()
+            buf_id(93)
+            buf_ip(tip)
+            buf_id(94)
+            sh_push_buf(21)
+
+            // Resolve gateway MAC via real ARP if needed
+            if net_r32(32) == 0 {
+                net_send_arp_req(tip)
+                let start = Hal.vr64(0x208000)
+                while net_r32(32) == 0 && Hal.vr64(0x208000) - start < 100 {
+                    let _ = rtl_poll_rx()
+                    Hal.pause()
+                }
+            }
+            if net_r32(32) == 0 {
+                sh_push_id(101, 14)
+            } else {
+                let seq: u32 = 1
+                while seq <= 3 {
+                    net_w32(44, 0)
+                    let t0 = Hal.vr64(0x208000)
+                    net_send_icmp_req(tip, seq.to_u16())
+                    while net_r32(44) == 0 && Hal.vr64(0x208000) - t0 < 80 {
+                        let _ = rtl_poll_rx()
+                        Hal.pause()
+                    }
+                    if net_r32(44) != 0 {
+                        let dt = (Hal.vr64(0x208000) - t0) * 10
+                        buf_reset()
+                        buf_id(95)
+                        buf_ip(tip)
+                        buf_id(96)
+                        buf_u64(seq.to_u64())
+                        buf_id(97)
+                        buf_u64(net_r32(52).to_u64())
+                        buf_id(98)
+                        buf_u64(dt)
+                        buf_id(99)
+                        sh_push_buf(20)
+                    } else {
+                        sh_push_id(100, 14)
+                    }
+                    seq += 1
+                }
+            }
+        }
     } else if tok1_len == 2 && tag == 0x00004C53 {
         // LS
         let found: u32 = 0
@@ -774,12 +1308,12 @@ fn sh_exec_cmd() needs { Hal } {
                 buf_ch(32)
                 buf_u64(Hal.r32(base + 20).to_u64())
                 buf_id(28)
-                sh_push_buf(12)
+                sh_push_buf(20)
                 found += 1
             }
             s += 1
         }
-        if found == 0 { sh_push_id(36, 11) }
+        if found == 0 { sh_push_id(36, 10) }
     } else if tok1_len == 3 && tag == 0x00434154 {
         // CAT <file>
         if arg1_len == 0 {
@@ -1122,23 +1656,25 @@ fn calc_press(k: u8) needs { Hal } {
 @overflow(wrap)
 fn draw_desktop() needs { Hal } {
     Hal.fill_rect(0, 32, 800, 568, 0)
-    let gy: i32 = 52
-    while gy < 596 {
-        let gx: i32 = 20
-        while gx < 796 {
+    let gy: i32 = 34
+    while gy < 600 {
+        let gx: i32 = if ((gy & 2) != 0) { 2 } else { 0 }
+        while gx < 800 {
             Hal.fill_rect(gx, gy, 2, 2, 1)
-            gx += 40
+            gx += 4
         }
-        gy += 40
+        gy += 2
     }
 }
 
 @overflow(wrap)
 fn draw_taskbar() needs { Hal } {
-    Hal.fill_rect(0, 0, 800, 32, 2)
-    Hal.fill_rect(0, 32, 800, 1, 8)
-    Hal.fill_rect(12, 11, 8, 10, 9)
-    let _ = draw_str_id(26, 8, 0, 10, 12)
+    Hal.fill_rect(0, 0, 800, 31, 2)
+    Hal.fill_rect(0, 31, 800, 1, 8)
+    Hal.fill_rect(0, 0, 800, 1, 16)
+    Hal.fill_rect(12, 10, 10, 12, 9)
+    draw_bevel(12, 10, 10, 12, 0)
+    let _ = draw_str_id(28, 8, 0, 19, 12)
 
     let focused = top_visible_win()
     let id: u32 = 0
@@ -1147,42 +1683,45 @@ fn draw_taskbar() needs { Hal } {
         let bw: i32 = if id == 0 { 60 } else if id == 1 { 78 } else if id == 2 { 54 } else if id == 3 { 78 } else { 60 }
         let is_vis = win_vis(id) != 0
         let is_foc = focused == id.to_i32()
-        let bg: u32 = if is_foc { 4 } else if is_vis { 3 } else { 2 }
-        let bd: u32 = if is_foc { 9 } else if is_vis { 8 } else { 3 }
-        draw_btn(bx, 4, bw, 24, bg, bd, win_title(id), if is_vis { 10 } else { 11 })
+        let bg: u32 = if is_foc { 4 } else { 3 }
+        draw_btn(bx, 4, bw, 23, bg, 8, win_title(id), if is_vis { 19 } else { 11 })
         if is_foc {
-            Hal.fill_rect(bx + 1, 26, bw - 2, 2, 9)
+            Hal.fill_rect(bx + 1, 25, bw - 2, 2, 9)
         }
         id += 1
     }
 
-    // Live Hardware CMOS RTC Clock Pill
-    Hal.fill_rect(704, 4, 88, 24, 7)
-    draw_border(704, 4, 88, 24, 8)
+    // Sunken classic workstation RTC clock well
+    Hal.fill_rect(704, 4, 88, 23, 6)
+    draw_bevel(704, 4, 88, 23, 1)
     let rtc = Hal.r64(0x200040)
     buf_reset()
     buf_hms(((rtc >> 16) & 0xFF).to_u32(), ((rtc >> 8) & 0xFF).to_u32(), (rtc & 0xFF).to_u32())
-    let _ = draw_buf(713, 8, 10, 8)
+    let _ = draw_buf(713, 8, 19, 8)
 }
 
 @overflow(wrap)
-fn draw_shell_body(wx: i32, wy: i32, wh: i32, focused: u32) needs { Hal } {
+fn draw_shell_body(wx: i32, wy: i32, ww: i32, wh: i32, focused: u32) needs { Hal } {
+    Hal.fill_rect(wx + 4, wy + 30, ww - 8, wh - 34, 7)
+    draw_bevel(wx + 4, wy + 30, ww - 8, wh - 34, 1)
     let lines = Hal.r32(0x202900)
-    let y = wy + 36
-    let r: u32 = 0
+    let max_rows = Hal.sdiv((wh - 62).to_i64(), 18).to_i32()
+    let start: i32 = if lines.to_i32() > max_rows { lines.to_i32() - max_rows } else { 0 }
+    let y = wy + 35
+    let r = start.to_u32()
     while r < lines {
-        if y + 18 >= wy + wh - 24 { break }
+        if y + 18 >= wy + wh - 20 { break }
         let col = Hal.r8(0x202800 + r.to_u64()).to_u32()
-        let _ = draw_cstr(wx + 12, y, 0x202000 + r.to_u64() * 64, col, 47)
-        y += 20
+        let _ = draw_cstr(wx + 12, y, 0x202000 + r.to_u64() * 64, col, 48)
+        y += 18
         r += 1
     }
-    draw_char(wx + 12, y, 62, 9)
+    draw_char(wx + 12, y, 62, 21)
     let clen = Hal.r32(0x202904).to_i32()
     let show_len = if clen > 45 { 45 } else { clen }
     let cx = draw_cstr(wx + 30, y, 0x202910, 10, show_len)
     if focused != 0 {
-        Hal.fill_rect(cx, y + 14, 8, 2, 9)
+        Hal.fill_rect(cx, y + 14, 8, 2, 20)
     }
 }
 
@@ -1202,27 +1741,27 @@ fn note_walk(wx: i32, wy: i32, nlen: u32, skip: i32, do_draw: u32, focused: u32)
                 col = 0
             }
             if do_draw != 0 && line >= skip && line - skip < 15 {
-                draw_char(wx + 14 + col * 9, wy + 68 + (line - skip) * 20, ch, 10)
+                draw_char(wx + 14 + col * 9, wy + 68 + (line - skip) * 20, ch, 19)
             }
             col += 1
         }
         p += 1
     }
     if do_draw != 0 && focused != 0 && line >= skip && line - skip < 15 {
-        Hal.fill_rect(wx + 14 + col * 9, wy + 68 + (line - skip) * 20, 2, 16, 9)
+        Hal.fill_rect(wx + 14 + col * 9, wy + 68 + (line - skip) * 20, 2, 16, 19)
     }
     line + 1
 }
 
 @overflow(wrap)
 fn draw_notepad_body(wx: i32, wy: i32, ww: i32, focused: u32) needs { Hal } {
-    Hal.fill_rect(wx + 1, wy + 29, ww - 2, 30, 17)
-    Hal.fill_rect(wx + 1, wy + 59, ww - 2, 1, 8)
-    draw_btn(wx + 10, wy + 33, 56, 22, 4, 9, 18, 10)
-    draw_btn(wx + 74, wy + 33, 56, 22, 3, 8, 37, 10)
+    Hal.fill_rect(wx + 2, wy + 29, ww - 4, 30, 2)
+    Hal.fill_rect(wx + 2, wy + 59, ww - 4, 1, 8)
+    draw_btn(wx + 10, wy + 33, 56, 22, 3, 8, 18, 19)
+    draw_btn(wx + 74, wy + 33, 56, 22, 3, 8, 37, 19)
     draw_btn(wx + 138, wy + 33, 46, 22, 3, 8, 38, 11)
 
-    let _ = draw_cstr(wx + 200, wy + 36, 0x204810, 11, 14)
+    let _ = draw_cstr(wx + 200, wy + 36, 0x204810, 19, 14)
     let nlen = Hal.r32(0x204800)
     if Hal.r32(0x204804) != 0 {
         let _ = draw_str_id(wx + ww - 70, wy + 36, 20, 12, 8)
@@ -1235,7 +1774,7 @@ fn draw_notepad_body(wx: i32, wy: i32, ww: i32, focused: u32) needs { Hal } {
 
     if nlen == 0 {
         if focused != 0 {
-            Hal.fill_rect(wx + 14, wy + 68, 2, 16, 9)
+            Hal.fill_rect(wx + 14, wy + 68, 2, 16, 19)
         }
         let _ = draw_str_id(wx + 22, wy + 68, 48, 11, 44)
         return
@@ -1247,17 +1786,18 @@ fn draw_notepad_body(wx: i32, wy: i32, ww: i32, focused: u32) needs { Hal } {
 
 @overflow(wrap)
 fn draw_calc_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
-    // Recessed LCD well
+    Hal.fill_rect(wx + 2, wy + 29, ww - 4, 269, 2)
+    // Sunken dark-graphite LCD well
     Hal.fill_rect(wx + 12, wy + 38, ww - 24, 42, 7)
-    draw_border(wx + 12, wy + 38, ww - 24, 42, 8)
+    draw_bevel(wx + 12, wy + 38, ww - 24, 42, 1)
 
     // Optional pending operator badge on left of LCD
     let op = Hal.r32(0x206010)
     if op != 0 && Hal.r32(0x206018) == 0 {
-        draw_char(wx + 20, wy + 51, op.to_u8(), 13)
+        draw_char(wx + 20, wy + 51, op.to_u8(), 21)
     }
 
-    // Right-aligned main value or ERR: DIV/0
+    // Right-aligned main value (phosphor sage) or ERR: DIV/0 (terracotta red)
     if Hal.r32(0x206018) != 0 {
         let _ = draw_str_id(wx + ww - 110, wy + 51, 33, 14, 12)
     } else {
@@ -1265,10 +1805,10 @@ fn draw_calc_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
         buf_i64(Hal.r64(0x206008).to_i64())
         let blen = Hal.r32(0x2001F0).to_i32()
         let tx = wx + ww - 20 - blen * 9
-        let _ = draw_buf(tx, wy + 51, 12, 22)
+        let _ = draw_buf(tx, wy + 51, 20, 22)
     }
 
-    // 4x4 clickable button grid
+    // 4x4 tactile 3D beveled button grid
     let keys = Hal.str_ptr(34)
     let r: i32 = 0
     while r < 4 {
@@ -1279,9 +1819,9 @@ fn draw_calc_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
             let k = Hal.r8(keys + (r * 4 + c).to_u64())
             let is_active_op = op == k.to_u32() && op != 0
             let bg: u32 = if k == 67 { 14 } else if k == 61 { 9 } else if is_active_op { 13 } else if c == 3 { 4 } else { 3 }
-            let fg: u32 = if k == 61 || is_active_op { 5 } else { 10 }
+            let fg: u32 = if k == 67 || k == 61 || is_active_op { 10 } else { 19 }
             Hal.fill_rect(bx, by, 62, 40, bg)
-            draw_border(bx, by, 62, 40, if is_active_op { 13 } else { 8 })
+            draw_bevel(bx, by, 62, 40, if is_active_op { 1 } else { 0 })
             draw_char(bx + 27, by + 12, k, fg)
             c += 1
         }
@@ -1294,14 +1834,14 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     let x = wx + 12
     let y = wy + 38
     let _ = draw_str_id(x, y, 10, 9, 29)
-    let _ = draw_str_id(x, y + 20, 11, 11, 29)
+    let _ = draw_str_id(x, y + 18, 11, 11, 29)
 
-    // CPUID Vendor & Brand (zero truncation!)
+    // CPUID Vendor & Brand
     buf_reset()
     buf_id(12)
     buf_cstr(0x5060)
-    let _ = draw_buf(x, y + 44, 13, 29)
-    let _ = draw_cstr(x, y + 64, 0x5028, 10, 29)
+    let _ = draw_buf(x, y + 40, 19, 29)
+    let _ = draw_cstr(x, y + 58, 0x5028, 11, 29)
 
     // Real E820 RAM MB + region count
     buf_reset()
@@ -1311,10 +1851,10 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     buf_u64(Hal.r32(0x5014).to_u64())
     buf_id(26)
     buf_ch(41)
-    let _ = draw_buf(x, y + 88, 12, 29)
+    let _ = draw_buf(x, y + 80, 12, 29)
 
     // Video mode
-    let _ = draw_str_id(x, y + 108, 15, 11, 29)
+    let _ = draw_str_id(x, y + 98, 15, 11, 29)
 
     // Image & raw kernel bytes
     buf_reset()
@@ -1323,7 +1863,10 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     buf_id(27)
     buf_u64(Hal.r32(0x5024).to_u64())
     buf_id(28)
-    let _ = draw_buf(x, y + 128, 9, 29)
+    let _ = draw_buf(x, y + 118, 9, 29)
+
+    // Network status
+    let _ = draw_str_id(x, y + 138, if net_r32(0) != 0 { 103 } else { 104 }, 19, 29)
 
     // Disk count + live Uptime HH:MM:SS
     buf_reset()
@@ -1332,14 +1875,14 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     buf_id(42)
     buf_id(17)
     buf_up_hms()
-    let _ = draw_buf(x, y + 152, 12, 29)
+    let _ = draw_buf(x, y + 158, 12, 29)
 }
 
 @overflow(wrap)
 fn draw_files_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
-    Hal.fill_rect(wx + 1, wy + 29, ww - 2, 30, 17)
-    Hal.fill_rect(wx + 1, wy + 59, ww - 2, 1, 8)
-    draw_btn(wx + 10, wy + 33, 56, 22, 4, 9, 50, 10)
+    Hal.fill_rect(wx + 2, wy + 29, ww - 4, 30, 2)
+    Hal.fill_rect(wx + 2, wy + 59, ww - 4, 1, 8)
+    draw_btn(wx + 10, wy + 33, 56, 22, 3, 8, 50, 19)
     if st_r32(92) != 0 {
         let _ = draw_str_id(wx + 76, wy + 36, 51, 12, 10)
     }
@@ -1351,21 +1894,21 @@ fn draw_files_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
 
     let row_idx: i32 = 0
     let s: u32 = 0
-    while s < 16 && row_idx < 15 {
+    while s < 16 && row_idx < 6 {
         let base = fs_slot_addr(s)
         if Hal.r32(base + 16) != 0 {
-            let ry = wy + 66 + row_idx * 22
-            let rbg: u32 = if (row_idx & 1) == 0 { 7 } else { 6 }
+            let ry = wy + 64 + row_idx * 22
+            let rbg: u32 = if (row_idx & 1) == 0 { 17 } else { 6 }
             Hal.fill_rect(wx + 6, ry, ww - 12, 20, rbg)
-            let _ = draw_cstr(wx + 12, ry + 2, base, 10, 15)
+            let _ = draw_cstr(wx + 12, ry + 2, base, 19, 15)
             buf_reset()
             buf_u64(Hal.r32(base + 20).to_u64())
             buf_id(28)
-            let _ = draw_buf(wx + 168, ry + 2, 11, 8)
+            let _ = draw_buf(wx + 178, ry + 2, 11, 8)
             let persisted = Hal.r32(base + 2024) != 0
-            let _ = draw_str_id(wx + 244, ry + 2, if persisted { 54 } else { 55 }, if persisted { 12 } else { 13 }, 7)
-            draw_btn(wx + 308, ry + 1, 48, 18, 4, 9, 52, 10)
-            draw_btn(wx + 362, ry + 1, 44, 18, 14, 8, 53, 10)
+            let _ = draw_str_id(wx + 266, ry + 2, if persisted { 54 } else { 55 }, if persisted { 12 } else { 13 }, 7)
+            draw_btn(wx + 344, ry + 1, 52, 18, 3, 8, 52, 19)
+            draw_btn(wx + 402, ry + 1, 48, 18, 14, 8, 53, 10)
             row_idx += 1
         }
         s += 1
@@ -1382,16 +1925,18 @@ fn draw_window(id: u32, focused: u32) needs { Hal } {
     let ww = win_w(id)
     let wh = win_h(id)
 
-    Hal.fill_rect(wx + 4, wy + 4, ww, wh, 15)
+    Hal.fill_rect(wx + 3, wy + 3, ww, wh, 15)
     Hal.fill_rect(wx, wy, ww, wh, 6)
-    draw_border(wx, wy, ww, wh, if focused != 0 { 9 } else { 8 })
-    Hal.fill_rect(wx + 1, wy + 1, ww - 2, 27, if focused != 0 { 5 } else { 3 })
-    Hal.fill_rect(wx + 1, wy + 28, ww - 2, 1, 8)
-    let _ = draw_str_id(wx + 10, wy + 6, win_title(id), if focused != 0 { 10 } else { 11 }, 16)
-    Hal.fill_rect(wx + ww - 24, wy + 5, 18, 18, 14)
-    draw_char(wx + ww - 19, wy + 5, 120, 10)
+    draw_border(wx, wy, ww, wh, 15)
+    draw_bevel(wx + 1, wy + 1, ww - 2, wh - 2, 0)
+    Hal.fill_rect(wx + 2, wy + 2, ww - 4, 26, if focused != 0 { 5 } else { 22 })
+    Hal.fill_rect(wx + 2, wy + 28, ww - 4, 1, 8)
+    let _ = draw_str_id(wx + 10, wy + 6, win_title(id), 10, 16)
+    Hal.fill_rect(wx + ww - 24, wy + 5, 18, 18, 3)
+    draw_bevel(wx + ww - 24, wy + 5, 18, 18, 0)
+    draw_char(wx + ww - 19, wy + 5, 120, 19)
 
-    if id == 0 { draw_shell_body(wx, wy, wh, focused) }
+    if id == 0 { draw_shell_body(wx, wy, ww, wh, focused) }
     else if id == 1 { draw_notepad_body(wx, wy, ww, focused) }
     else if id == 2 { draw_calc_body(wx, wy, ww) }
     else if id == 3 { draw_sysinfo_body(wx, wy) }
@@ -1468,7 +2013,7 @@ fn handle_app_click(id: u32, rx: i32, ry: i32) needs { Hal } {
                 let base = fs_slot_addr(s)
                 if Hal.r32(base + 16) != 0 {
                     if row_idx == target_row {
-                        if rx >= 362 && rx < 406 {
+                        if rx >= 402 && rx < 450 {
                             let _ = fs_remove(base, cstr_len(base))
                             st_w32(52, 1)
                         } else {
@@ -1678,16 +2223,19 @@ pub fn main() {
         // Load or auto-format persistent RattusFS v1 on primary ATA PIO disk (LBA 63..127)
         fs_boot_load()
 
-        // Clean non-overlapping 800x600 desktop showcase
-        win_init(0, 16, 44, 456, 540, 1, 1)    // Shell (focused)
-        win_init(1, 124, 72, 480, 392, 0, 2)   // Notepad (1 click on taskbar)
-        win_init(2, 488, 288, 296, 296, 1, 3)  // Calc
-        win_init(3, 488, 44, 296, 232, 1, 4)   // SysInfo
-        win_init(4, 64, 76, 420, 412, 0, 49)   // Files (1 click on taskbar)
+        // Initialize RTL8139 NIC over PCI (if present)
+        rtl_init()
+
+        // Clean non-overlapping 4-pane 800x600 Classic Workstation layout
+        win_init(0, 14, 42, 464, 336, 1, 1)    // Shell (focused)
+        win_init(1, 124, 72, 480, 392, 0, 2)   // Notepad (1 click on taskbar or Files [Open])
+        win_init(2, 490, 286, 296, 302, 1, 3)  // Calc
+        win_init(3, 490, 42, 296, 232, 1, 4)   // SysInfo
+        win_init(4, 14, 388, 464, 200, 1, 49)  // Files (visible beside Calc!)
 
         // Startup Shell banner
-        sh_push_id(5, 9)
-        sh_push_id(6, 12)
+        sh_push_id(5, 21)
+        sh_push_id(6, 20)
 
         // Read initial CMOS RTC
         let rtc0 = Hal.rtc_read()
@@ -1742,6 +2290,7 @@ pub fn main() {
                 }
                 sched_enter(3)
                 st_w32(96, st_r32(96) + 1)
+                let _ = rtl_poll_rx()
                 bg_div += 1
                 if bg_div >= 10 {
                     bg_div = 0

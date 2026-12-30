@@ -8,6 +8,10 @@ if [[ ! -x build/zx0_pack || tools/zx0_pack.c -nt build/zx0_pack ]]; then
   clang -O2 -Wall -Wextra tools/zx0_pack.c -o build/zx0_pack
 fi
 
+# 1b. Assemble external flat binary HELLO.BIN (embedded into RattusFS seed)
+nasm -f bin apps/hello.asm -o build/hello.bin
+HELLO_SZ=$(stat -c%s build/hello.bin)
+
 # 2. Compile Blood 0.0.28 kernel -> LLVM IR -> inline HAL IPO -> minsize/optsize baseline x86-64
 rm -rf build/ir build/ir_clean
 mkdir -p build/ir_clean
@@ -78,9 +82,10 @@ truncate -s "$DISK_IMG_BYTES" build/rattus-os.img
 PCT=$(awk "BEGIN { printf \"%.1f\", (100.0 * ${ZX0_KSIZE}) / ${RAW_KSIZE} }")
 VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${OS_CORE_BYTES} }")
 
-echo "=== RATTUS OS 2.0 WORLD-RECORD BYTE BUDGET ==="
+echo "=== RATTUS OS 3.0 WORLD-RECORD BYTE BUDGET ==="
 echo "MBR (Font+E820+VBE+LM): $(stat -c%s build/mbr.bin) bytes (1 sector)"
 echo "Stage2 ZX0+BCJ stub:    ${S2_STUB} bytes"
+echo "Embedded HELLO.BIN:     ${HELLO_SZ} bytes"
 echo "Kernel (uncompressed):  ${RAW_KSIZE} bytes"
 echo "Kernel (ZX0+BCJ):       ${ZX0_KSIZE} bytes (${PCT}% of original)"
 echo "Raw combined OS Core:   ${RAW_COMBINED} bytes"

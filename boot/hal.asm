@@ -7,10 +7,10 @@ extern rattus_blood_main
 
 ; Entry point at 0x100000 (1 MiB) — runs inside ZX0-compressed payload!
 kernel_entry:
-    ; Zero kernel state RAM (0x200000..0x240000 = 256 KiB)
+    ; Zero kernel state RAM (0x200000..0x260000 = 384 KiB)
     mov edi, 0x200000
     xor eax, eax
-    mov ecx, 0x8000
+    mov ecx, 0xC000
     cld
     rep stosq
 
@@ -72,6 +72,9 @@ global hal_rtc_read
 global hal_str_ptr
 global hal_irq_init
 global hal_syscall
+global hal_exec_user
+global hal_hello_ptr
+global hal_hello_len
 global hal_ata_read
 global hal_ata_write
 
@@ -84,6 +87,8 @@ IRQ_STATE equ 0x208000
 KBD_RING  equ 0x208100
 MOU_RING  equ 0x208200
 IDT_ADDR  equ 0x209000
+SYS_OUT   equ 0x230000
+SYS_META  equ 0x230800
 
 hal_halt:
     mov dx, 0x604
@@ -529,8 +534,9 @@ isr_irq12:
     pop rax
     iretq
 
-; Minimal int 0x80 syscall handler:
-; rax = num: 0=SYS_WRITE(buf=rdi,len=rsi), 1=SYS_READ(dst=rdi), 2=SYS_YIELD, 3=SYS_EXIT(slot=rdi), 4=SYS_GETPID
+; Extended int 0x80 syscall handler:
+; rax = num: 0/1=SYS_WRITE(rdi=buf,rsi=len or 0 for NUL), 2=SYS_YIELD,
+;            3=SYS_EXIT(rdi=code), 4=SYS_GETPID, 5=SYS_UPTIME
 isr_syscall:
     push rcx
     push rdx
@@ -540,50 +546,77 @@ isr_syscall:
     test rax, rax
     jz .sys_write
     cmp rax, 1
-    je .sys_read
+    je .sys_write
     cmp rax, 2
     je .sys_yield
     cmp rax, 3
     je .sys_exit
     cmp rax, 4
     je .sys_getpid
+    cmp rax, 5
+    je .sys_uptime
     mov rax, -1
     jmp .sys_ret
 .sys_write:
     mov rcx, rsi
     mov rsi, rdi
-    mov dx, 0x3F8
     test rcx, rcx
+    jnz .sw_len_ok
+    ; Compute NUL-terminated length (capped at 512 B)
+    xor ecx, ecx
+.sw_strlen:
+    cmp ecx, 512
+    jae .sw_len_ok
+    cmp byte [rsi + rcx], 0
+    je .sw_len_ok
+    inc ecx
+    jmp .sw_strlen
+.sw_len_ok:
+    mov r8d, ecx
+    cmp dword [SYS_META + 0x18], 0     ; user_running?
+    je .sw_serial
+    mov edx, [SYS_META]                ; sys_out_len
+    test ecx, ecx
+    jz .sw_done
+.sw_buf_loop:
+    cmp edx, 2040
+    jae .sw_buf_done
+    lodsb
+    mov [SYS_OUT + rdx], al
+    inc edx
+    dec ecx
+    jnz .sw_buf_loop
+.sw_buf_done:
+    mov [SYS_META], edx
+    mov byte [SYS_OUT + rdx], 0
+    jmp .sw_done
+.sw_serial:
+    mov dx, 0x3F8
+    test ecx, ecx
     jz .sw_done
 .sw_loop:
     lodsb
     out dx, al
-    dec rcx
+    dec ecx
     jnz .sw_loop
 .sw_done:
-    mov rax, [rsp + 16]                ; return original rsi (len)
-    jmp .sys_ret
-.sys_read:
-    mov eax, [IRQ_STATE + 0x20]        ; kbd_head
-    mov ecx, [IRQ_STATE + 0x24]        ; kbd_tail
-    cmp eax, ecx
-    je .sr_empty
-    and ecx, 0xFF
-    mov al, [KBD_RING + rcx]
-    mov [rdi], al
-    inc cl
-    movzx ecx, cl
-    mov [IRQ_STATE + 0x24], ecx
-    mov eax, 1
-    jmp .sys_ret
-.sr_empty:
-    xor eax, eax
+    mov eax, r8d                       ; return bytes written
     jmp .sys_ret
 .sys_yield:
     mov dword [IRQ_STATE + 0x18], 1
     mov rax, [IRQ_STATE]               ; return pit_ticks
     jmp .sys_ret
 .sys_exit:
+    cmp dword [SYS_META + 0x18], 0     ; user_running?
+    je .se_task
+    mov [SYS_META + 0x08], rdi         ; user_exit_code
+    mov dword [SYS_META + 0x18], 0     ; user_running = 0
+    lea rax, [rel hal_exec_user_done]
+    mov [rsp + 32], rax                ; patch IRETQ RIP
+    mov rax, [SYS_META + 0x10]
+    mov [rsp + 56], rax                ; patch IRETQ RSP
+    jmp .sys_ret
+.se_task:
     cmp rdi, 3
     jb .se_done
     cmp rdi, 8
@@ -596,12 +629,47 @@ isr_syscall:
 .sys_getpid:
     mov eax, [IRQ_STATE + 0x1C]
     inc eax
+    jmp .sys_ret
+.sys_uptime:
+    mov rax, [IRQ_STATE]
 .sys_ret:
     pop rdi
     pop rsi
     pop rdx
     pop rcx
     iretq
+
+hal_exec_user:
+    ; rdi = entry point address in USER_EXEC_BUF -> returns exit code in rax
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov dword [SYS_META], 0            ; sys_out_len = 0
+    mov qword [SYS_META + 0x08], 0     ; user_exit_code = 0
+    mov [SYS_META + 0x10], rsp         ; user_saved_rsp
+    mov dword [SYS_META + 0x18], 1     ; user_running = 1
+    call rdi
+hal_exec_user_done:
+    mov dword [SYS_META + 0x18], 0     ; user_running = 0
+    mov rax, [SYS_META + 0x08]         ; return user_exit_code
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+hal_hello_ptr:
+    lea rax, [rel hello_bin_data]
+    ret
+
+hal_hello_len:
+    mov eax, hello_bin_end - hello_bin_data
+    ret
 
 hal_syscall:
     ; rdi=num, rsi=a1, rdx=a2, rcx=a3 -> rax=num, rdi=a1, rsi=a2, rdx=a3
@@ -953,26 +1021,34 @@ null_idt:
     dw 0
     dq 0
 
+hello_bin_data:
+    incbin "build/hello.bin"
+hello_bin_end:
+
 palette:
-    dd 0x000B0F17   ; 0  Desktop deep obsidian
-    dd 0x00131B2B   ; 1  Desktop subtle grid dot
-    dd 0x00161E2E   ; 2  Top taskbar surface
-    dd 0x001E293B   ; 3  Inactive button / inactive titlebar / calc num
-    dd 0x0026354D   ; 4  Active button / calc op
-    dd 0x000F172A   ; 5  Active titlebar
-    dd 0x00131C2B   ; 6  Window body
-    dd 0x00090E18   ; 7  Recessed input/LCD/clock well
-    dd 0x00334155   ; 8  Subtle border / divider
-    dd 0x0038BDF8   ; 9  Sky accent
-    dd 0x00F1F5F9   ; 10 Primary white text
-    dd 0x0094A3B8   ; 11 Muted slate secondary text
-    dd 0x004ADE80   ; 12 Emerald green
-    dd 0x00FACC15   ; 13 Amber gold
-    dd 0x00EF4444   ; 14 Coral red
-    dd 0x0005080F   ; 15 Drop shadow & cursor outline
-    dd 0x00FFFFFF   ; 16 Pure white cursor fill
-    dd 0x001A2538   ; 17 Toolbar strip
+    dd 0x003A4452   ; 0  Desktop matte steel-slate (NeXTSTEP/BeOS inspired)
+    dd 0x00323B48   ; 1  Desktop subtle 2x2 stipple
+    dd 0x00D8DBE0   ; 2  Platinum chrome taskbar / frame / toolbar
+    dd 0x00E4E6EA   ; 3  Raised platinum button face
+    dd 0x00C2C6CE   ; 4  Pressed / active platinum button & calc op
+    dd 0x0023272E   ; 5  Active window charcoal titlebar
+    dd 0x00F6F7F8   ; 6  Light paper interior (Notepad / Files / SysInfo)
+    dd 0x00181B20   ; 7  Dark graphite terminal & Calc LCD well
+    dd 0x006C727D   ; 8  3D dark bevel shadow / divider
+    dd 0x003B5E8C   ; 9  Classic Prussian steel-blue accent
+    dd 0x00EFEFED   ; 10 Warm white text on dark titlebar / Shell
+    dd 0x005C6370   ; 11 Muted slate ink on light surfaces
+    dd 0x002E7D4F   ; 12 Forest green ([DISK] / light-surface OK)
+    dd 0x00B87D28   ; 13 Warm brass / ochre highlight
+    dd 0x00B83B3B   ; 14 Muted terracotta red (Calc C / error / [Del])
+    dd 0x0014171C   ; 15 Outer crisp frame, drop shadow & cursor outline
+    dd 0x00FFFFFF   ; 16 Pure white 3D top/left bevel highlight & cursor fill
+    dd 0x00E9ECEF   ; 17 Alternating light row tint in Files
     dd 0x007F1D1D   ; 18 Panic crimson
+    dd 0x0016181D   ; 19 Deep charcoal primary ink on platinum / paper
+    dd 0x0078C690   ; 20 Soft phosphor sage text inside dark Shell & Calc LCD
+    dd 0x00E0B060   ; 21 Soft phosphor amber headers inside dark Shell
+    dd 0x008A909B   ; 22 Inactive window warm-grey titlebar
 
 cursor_bitmap:
     dd (0x8000 << 16) | 0x0000
@@ -1010,13 +1086,13 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 2.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 3.0 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
-    db "help ver mem cpu ps df sync", 0                       ; 7
-    db "ls cat write rm uptime date cls reboot halt", 0        ; 8
+    db "help ver mem cpu ps df sync run hexdump", 0           ; 7
+    db "lspci net ping ls cat write rm date cls halt", 0      ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 2.0 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + IDT/ATA", 0                      ; 11
+    db "OS:   Rattus OS 3.0 (x86-64)", 0                      ; 10
+    db "Kern: Blood 0.0.28 + PCI/NET", 0                      ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
@@ -1087,3 +1163,27 @@ str_pool:
     db "Core: ", 0                                            ; 79
     db " B  Disk: 65536 B  Syncs: ", 0                        ; 80
     db "FREE", 0                                              ; 81
+    db "HELLO.BIN", 0                                         ; 82
+    db "[EXIT ", 0                                            ; 83
+    db "]", 0                                                 ; 84
+    db "No RTL8139 NIC found.", 0                             ; 85
+    db "NIC: RTL8139 (PCI 00:", 0                             ; 86
+    db " IO 0x", 0                                            ; 87
+    db "MAC: ", 0                                             ; 88
+    db "IP:  10.0.2.15/24  GW: 10.0.2.2", 0                   ; 89
+    db "RX:  ", 0                                             ; 90
+    db " pkts  TX: ", 0                                       ; 91
+    db " pkts", 0                                             ; 92
+    db "PING ", 0                                             ; 93
+    db ": 56 data bytes", 0                                   ; 94
+    db "64 bytes from ", 0                                    ; 95
+    db ": icmp_seq=", 0                                       ; 96
+    db " ttl=", 0                                             ; 97
+    db " time=", 0                                            ; 98
+    db "ms", 0                                                ; 99
+    db "Request timeout.", 0                                  ; 100
+    db "ARP timeout.", 0                                      ; 101
+    db " RTL8139", 0                                          ; 102
+    db "Net:  RTL8139 10.0.2.15", 0                           ; 103
+    db "Net:  none", 0                                        ; 104
+    db "00:", 0                                               ; 105

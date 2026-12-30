@@ -6,6 +6,7 @@ if [[ ! -f build/rattus-os.img ]]; then
 fi
 exec qemu-system-x86_64 \
   -drive format=raw,file=build/rattus-os.img,cache=writethrough \
+  -nic user,model=rtl8139 \
   -display gtk \
-  -name "Rattus OS 2.0 (Blood x86-64)" \
+  -name "Rattus OS 3.0 (Blood x86-64 + PCI/NET)" \
   -serial stdio
