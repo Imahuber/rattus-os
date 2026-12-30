@@ -54,27 +54,35 @@ nasm -f bin boot/stage2.asm -o build/stage2_packed.bin
 S2_TOTAL=$(stat -c%s build/stage2_packed.bin)
 S2_STUB=$(( S2_TOTAL - ZX0_KSIZE ))
 S2_SECTORS=$(( (S2_TOTAL + 511) / 512 ))
-FINAL_IMG_BYTES=$(( (S2_SECTORS + 1) * 512 ))
+if (( S2_SECTORS > 62 )); then
+  echo "ERROR: Stage 2 + ZX0 kernel exceeds 62 sectors (${S2_SECTORS} > 62), would overwrite RattusFS superblock at LBA 63!" >&2
+  exit 1
+fi
+OS_CORE_BYTES=$(( (S2_SECTORS + 1) * 512 ))
+DISK_IMG_BYTES=65536
 
 # 6. Assemble 512-byte MBR (Font + E820 + VBE 800x600x32 + 64-bit Long Mode) & final .img
 nasm -f bin \
   -DKERNEL_SECTORS="${S2_SECTORS}" \
-  -DIMG_BYTES="${FINAL_IMG_BYTES}" \
+  -DIMG_BYTES="${OS_CORE_BYTES}" \
   -DRAW_BYTES="${RAW_KSIZE}" \
   boot/mbr.asm -o build/mbr.bin
 
-cat build/mbr.bin build/stage2_packed.bin > build/rattus-os.img
-RAW_COMBINED=$(stat -c%s build/rattus-os.img)
-PADDED_SIZE=$(( ((RAW_COMBINED + 511) / 512) * 512 ))
-truncate -s "$PADDED_SIZE" build/rattus-os.img
+cat build/mbr.bin build/stage2_packed.bin > build/rattus-os-core.bin
+RAW_COMBINED=$(stat -c%s build/rattus-os-core.bin)
+truncate -s "$OS_CORE_BYTES" build/rattus-os-core.bin
+
+cp build/rattus-os-core.bin build/rattus-os.img
+truncate -s "$DISK_IMG_BYTES" build/rattus-os.img
 
 PCT=$(awk "BEGIN { printf \"%.1f\", (100.0 * ${ZX0_KSIZE}) / ${RAW_KSIZE} }")
-VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${PADDED_SIZE} }")
+VS_KOLIBRI=$(awk "BEGIN { printf \"%.1f\", 1474560.0 / ${OS_CORE_BYTES} }")
 
-echo "=== RATTUS OS 1.0 WORLD-RECORD BYTE BUDGET ==="
+echo "=== RATTUS OS 2.0 WORLD-RECORD BYTE BUDGET ==="
 echo "MBR (Font+E820+VBE+LM): $(stat -c%s build/mbr.bin) bytes (1 sector)"
 echo "Stage2 ZX0+BCJ stub:    ${S2_STUB} bytes"
 echo "Kernel (uncompressed):  ${RAW_KSIZE} bytes"
 echo "Kernel (ZX0+BCJ):       ${ZX0_KSIZE} bytes (${PCT}% of original)"
-echo "Raw combined image:     ${RAW_COMBINED} bytes"
-echo "Final bootable .img:    ${PADDED_SIZE} bytes ($((PADDED_SIZE / 512)) sectors) — ${VS_KOLIBRI}x smaller than KolibriOS (1.44 MB)!"
+echo "Raw combined OS Core:   ${RAW_COMBINED} bytes"
+echo "OS Core (padded):       ${OS_CORE_BYTES} bytes ($((OS_CORE_BYTES / 512)) sectors) — ${VS_KOLIBRI}x smaller than KolibriOS (1.44 MB)!"
+echo "Total Disk Image (.img): ${DISK_IMG_BYTES} bytes (128 sectors = 32 KB Core Zone + 32 KB RattusFS v1)"

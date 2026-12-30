@@ -7,9 +7,15 @@ extern service Hal {
     fn w32(addr: u64, v: u32) = "hal_w32"
     fn r64(addr: u64) -> u64 = "hal_r64"
     fn w64(addr: u64, v: u64) = "hal_w64"
+    fn vr8(addr: u64) -> u8 = "hal_vr8"
+    fn vr32(addr: u64) -> u32 = "hal_vr32"
+    fn vw32(addr: u64, v: u32) = "hal_vw32"
+    fn vr64(addr: u64) -> u64 = "hal_vr64"
+    fn vw64(addr: u64, v: u64) = "hal_vw64"
     fn inb(port: u16) -> u8 = "hal_inb"
     fn outb(port: u16, v: u8) = "hal_outb"
     fn pause() = "hal_pause"
+    fn hlt_wait() = "hal_hlt_wait"
     fn halt() = "hal_halt"
     fn reboot() = "hal_reboot"
     fn udiv(a: u64, b: u64) -> u64 = "hal_udiv"
@@ -24,6 +30,10 @@ extern service Hal {
     fn ps2_init() = "hal_ps2_init"
     fn rtc_read() -> u64 = "hal_rtc_read"
     fn str_ptr(id: u32) -> u64 = "hal_str_ptr"
+    fn irq_init() = "hal_irq_init"
+    fn syscall(num: u64, a1: u64, a2: u64, a3: u64) -> u64 = "hal_syscall"
+    fn ata_read(lba: u32, buf: u64) -> u32 = "hal_ata_read"
+    fn ata_write(lba: u32, buf: u64) -> u32 = "hal_ata_write"
 }
 
 // ============================================================================
@@ -82,7 +92,7 @@ fn z_set(idx: u32, id: u32) needs { Hal } { Hal.w8(0x200048 + idx.to_u64(), id.t
 
 @overflow(wrap)
 fn top_visible_win() -> i32 needs { Hal } {
-    let i: i32 = 3
+    let i: i32 = 4
     while i >= 0 {
         let id = z_get(i.to_u32())
         if win_vis(id) != 0 {
@@ -97,14 +107,14 @@ fn top_visible_win() -> i32 needs { Hal } {
 fn focus_win(id: u32) needs { Hal } {
     Hal.w32(win_addr(id, 16), 1)
     let pos: u32 = 0
-    while pos < 4 {
+    while pos < 5 {
         if z_get(pos) == id {
             let j = pos
-            while j < 3 {
+            while j < 4 {
                 z_set(j, z_get(j + 1))
                 j += 1
             }
-            z_set(3, id)
+            z_set(4, id)
             st_w32(52, 1)
             return
         }
@@ -351,11 +361,113 @@ fn present_region(x: i32, y: i32, w: i32, h: i32) needs { Hal } {
 }
 
 // ============================================================================
-// RAMFS (16 file slots x 2048 B @ 0x210000)
+// RattusFS v1 (16 slots x 2048 B @ 0x210000 <-> ATA PIO LBA 63..127)
 // ============================================================================
 
 @overflow(wrap)
 fn fs_slot_addr(slot: u32) -> u64 { 0x210000 + slot.to_u64() * 2048 }
+
+@overflow(wrap)
+fn fs_count() -> u32 needs { Hal } {
+    let cnt: u32 = 0
+    let s: u32 = 0
+    while s < 16 {
+        if Hal.r32(fs_slot_addr(s) + 16) != 0 { cnt += 1 }
+        s += 1
+    }
+    cnt
+}
+
+@overflow(wrap)
+fn fs_used_bytes() -> u32 needs { Hal } {
+    let tot: u32 = 0
+    let s: u32 = 0
+    while s < 16 {
+        let base = fs_slot_addr(s)
+        if Hal.r32(base + 16) != 0 { tot += Hal.r32(base + 20) }
+        s += 1
+    }
+    tot
+}
+
+@overflow(wrap)
+fn fs_write_super() needs { Hal } {
+    if st_r32(80) == 0 { return }
+    let i: u64 = 0
+    while i < 512 {
+        Hal.w8(0x20A000 + i, 0)
+        i += 1
+    }
+    let syncs = st_r32(84) + 1
+    st_w32(84, syncs)
+    Hal.w32(0x20A000, 0x53465452)   // "RTFS"
+    Hal.w32(0x20A004, 1)            // version 1
+    Hal.w32(0x20A008, 16)           // max_slots
+    Hal.w32(0x20A00C, 64)           // first_slot_lba
+    Hal.w32(0x20A010, syncs)        // sync_count
+    Hal.w32(0x20A014, fs_count())   // used_slots
+    let _ = Hal.ata_write(63, 0x20A000)
+}
+
+@overflow(wrap)
+fn fs_flush_slot(slot: u32) needs { Hal } {
+    if st_r32(80) == 0 { return }
+    let base = fs_slot_addr(slot)
+    Hal.w32(base + 2024, 1)
+    let k: u32 = 0
+    while k < 4 {
+        let _ = Hal.ata_write(64 + slot * 4 + k, base + k.to_u64() * 512)
+        k += 1
+    }
+    fs_write_super()
+}
+
+@overflow(wrap)
+fn fs_sync() -> u32 needs { Hal } {
+    if st_r32(80) == 0 { return 0 }
+    let s: u32 = 0
+    while s < 16 {
+        let base = fs_slot_addr(s)
+        if Hal.r32(base + 16) != 0 {
+            Hal.w32(base + 2024, 1)
+        }
+        let k: u32 = 0
+        while k < 4 {
+            let _ = Hal.ata_write(64 + s * 4 + k, base + k.to_u64() * 512)
+            k += 1
+        }
+        s += 1
+    }
+    fs_write_super()
+    1
+}
+
+@overflow(wrap)
+fn fs_boot_load() needs { Hal } {
+    let ok = Hal.ata_read(63, 0x20A000)
+    if ok == 0 {
+        st_w32(80, 0)
+        let rn = Hal.str_ptr(21)
+        let rc = Hal.str_ptr(22)
+        let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+        return
+    }
+    st_w32(80, 1)
+    if Hal.r32(0x20A000) == 0x53465452 && Hal.r32(0x20A004) == 1 {
+        st_w32(84, Hal.r32(0x20A010))
+        let sec: u32 = 0
+        while sec < 64 {
+            let _ = Hal.ata_read(64 + sec, 0x210000 + sec.to_u64() * 512)
+            sec += 1
+        }
+    } else {
+        st_w32(84, 0)
+        let rn = Hal.str_ptr(21)
+        let rc = Hal.str_ptr(22)
+        let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+        let _ = fs_sync()
+    }
+}
 
 @overflow(wrap)
 fn fs_name_eq(slot_addr: u64, name_ptr: u64, name_len: u32) -> u32 needs { Hal } {
@@ -415,6 +527,8 @@ fn fs_write(name_ptr: u64, name_len: u32, data_ptr: u64, data_len: u32) -> i32 n
     Hal.w8(base + 24 + dl.to_u64(), 0)
     Hal.w32(base + 16, 1)
     Hal.w32(base + 20, dl)
+    fs_flush_slot(idx.to_u32())
+    st_w32(92, 0)
     idx
 }
 
@@ -422,19 +536,48 @@ fn fs_write(name_ptr: u64, name_len: u32, data_ptr: u64, data_len: u32) -> i32 n
 fn fs_remove(name_ptr: u64, name_len: u32) -> u32 needs { Hal } {
     let idx = fs_find(name_ptr, name_len)
     if idx < 0 { return 0 }
-    Hal.w32(fs_slot_addr(idx.to_u32()) + 16, 0)
+    let base = fs_slot_addr(idx.to_u32())
+    Hal.w32(base + 16, 0)
+    Hal.w32(base + 20, 0)
+    Hal.w32(base + 2024, 0)
+    fs_flush_slot(idx.to_u32())
+    st_w32(92, 0)
     1
 }
 
+// ============================================================================
+// Multitasking Task Table & Cooperative/Tick Scheduler (0x207000)
+// ============================================================================
+
 @overflow(wrap)
-fn fs_count() -> u32 needs { Hal } {
-    let cnt: u32 = 0
-    let s: u32 = 0
-    while s < 16 {
-        if Hal.r32(fs_slot_addr(s) + 16) != 0 { cnt += 1 }
-        s += 1
+fn task_addr(slot: u32, off: u64) -> u64 { 0x207000 + slot.to_u64() * 64 + off }
+
+@overflow(wrap)
+fn task_init() needs { Hal } {
+    let i: u32 = 0
+    while i < 5 {
+        let b = task_addr(i, 0)
+        Hal.w32(b, i + 1)                    // PID 1..5
+        Hal.w32(b + 4, if i == 4 { 3 } else { 2 }) // idle=SLEEP, others=READY
+        Hal.vw64(b + 8, 0)                   // ticks
+        Hal.w64(b + 16, 0)                   // switches
+        Hal.w32(b + 24, 56 + i)              // name str_id
+        i += 1
     }
-    cnt
+    Hal.vw32(0x20801C, 0)
+}
+
+@overflow(wrap)
+fn sched_enter(slot: u32) needs { Hal } {
+    let prev = Hal.vr32(0x20801C)
+    if prev != slot && prev < 5 {
+        let pb = task_addr(prev, 0)
+        Hal.w32(pb + 4, if prev == 4 { 3 } else { 2 })
+    }
+    let nb = task_addr(slot, 0)
+    Hal.w32(nb + 4, 1)                       // RUN
+    Hal.w64(nb + 16, Hal.r64(nb + 16) + 1)   // switches++
+    Hal.vw32(0x20801C, slot)
 }
 
 // ============================================================================
@@ -678,11 +821,86 @@ fn sh_exec_cmd() needs { Hal } {
         } else {
             sh_push_id(23, 14)
         }
+    } else if tok1_len == 2 && tag == 0x00005053 {
+        // PS (live multitasking task table + IRQ/syscall telemetry)
+        sh_push_id(64, 9)
+        let i: u32 = 0
+        while i < 5 {
+            let b = task_addr(i, 0)
+            buf_reset()
+            buf_u64(Hal.r32(b).to_u64())
+            buf_ch(32)
+            buf_ch(32)
+            let nid = Hal.r32(b + 24)
+            let np = Hal.str_ptr(nid)
+            buf_cstr(np)
+            let pad = 11 - cstr_len(np).to_i32()
+            let p: i32 = 0
+            while p < pad {
+                buf_ch(32)
+                p += 1
+            }
+            let st = Hal.r32(b + 4)
+            let st_id: u32 = if st == 1 { 61 } else if st == 2 { 62 } else if st == 3 { 63 } else { 81 }
+            buf_id(st_id)
+            let sp = 6 - cstr_len(Hal.str_ptr(st_id)).to_i32()
+            let q: i32 = 0
+            while q < sp {
+                buf_ch(32)
+                q += 1
+            }
+            buf_u64(Hal.vr64(b + 8))
+            sh_push_buf(if st == 1 { 12 } else { 10 })
+            i += 1
+        }
+        buf_reset()
+        buf_id(69)
+        buf_u64(Hal.vr64(0x208000))
+        buf_id(70)
+        buf_u64(Hal.vr64(0x208008))
+        buf_id(71)
+        buf_u64(Hal.vr64(0x208010))
+        buf_id(72)
+        buf_u64(Hal.vr64(0x208030))
+        sh_push_buf(11)
+    } else if tok1_len == 4 && tag == 0x53594E43 {
+        // SYNC (flush RattusFS to ATA PIO disk)
+        if fs_sync() != 0 {
+            buf_reset()
+            buf_id(74)
+            buf_u64(fs_count().to_u64())
+            buf_id(75)
+            buf_u64(st_r32(84).to_u64())
+            buf_ch(41)
+            sh_push_buf(12)
+        } else {
+            sh_push_id(68, 14)
+        }
+    } else if tok1_len == 2 && tag == 0x00004446 {
+        // DF (disk & filesystem usage)
+        sh_push_id(if st_r32(80) != 0 { 65 } else { 66 }, 9)
+        buf_reset()
+        buf_id(76)
+        buf_u64(fs_count().to_u64())
+        buf_id(42)
+        buf_id(77)
+        buf_u64(fs_used_bytes().to_u64())
+        buf_id(78)
+        sh_push_buf(12)
+        buf_reset()
+        buf_id(79)
+        buf_u64(Hal.r32(0x5020).to_u64())
+        buf_id(80)
+        buf_u64(st_r32(84).to_u64())
+        sh_push_buf(11)
     } else if tok1_len == 6 && tag == 0x55505449 {
         // UPTIME
         buf_reset()
         buf_id(40)
         buf_up_hms()
+        buf_id(47)
+        buf_u64(Hal.vr64(0x208000))
+        buf_id(73)
         sh_push_buf(12)
     } else if tok1_len == 4 && tag == 0x44415445 {
         // DATE
@@ -702,9 +920,11 @@ fn sh_exec_cmd() needs { Hal } {
         sh_clear()
     } else if tok1_len == 6 && tag == 0x5245424F {
         // REBOOT
+        fs_write_super()
         Hal.reboot()
     } else if tok1_len == 4 && tag == 0x48414C54 {
         // HALT
+        fs_write_super()
         Hal.halt()
     } else {
         sh_push_id(9, 14)
@@ -720,33 +940,56 @@ fn sh_exec_cmd() needs { Hal } {
 // ============================================================================
 
 @overflow(wrap)
+fn note_set_name_cstr(addr: u64) needs { Hal } {
+    let i: u32 = 0
+    while i < 15 {
+        let c = Hal.r8(addr + i.to_u64())
+        if c == 0 { break }
+        Hal.w8(0x204810 + i.to_u64(), c)
+        i += 1
+    }
+    Hal.w8(0x204810 + i.to_u64(), 0)
+}
+
+@overflow(wrap)
 fn note_save() needs { Hal } {
     let nlen = Hal.r32(0x204800)
-    let nm = Hal.str_ptr(19)
-    let _ = fs_write(nm, 8, 0x204000, nlen)
+    let nm_len = cstr_len(0x204810)
+    if nm_len == 0 {
+        note_set_name_cstr(Hal.str_ptr(19))
+    }
+    let _ = fs_write(0x204810, cstr_len(0x204810), 0x204000, nlen)
     Hal.w32(0x204804, 1)
     st_w32(52, 1)
 }
 
 @overflow(wrap)
+fn note_open_slot(slot: u32) needs { Hal } {
+    let base = fs_slot_addr(slot)
+    note_set_name_cstr(base)
+    let sz = Hal.r32(base + 20)
+    let i: u32 = 0
+    while i < sz && i < 1800 {
+        Hal.w8(0x204000 + i.to_u64(), Hal.r8(base + 24 + i.to_u64()))
+        i += 1
+    }
+    Hal.w8(0x204000 + i.to_u64(), 0)
+    Hal.w32(0x204800, i)
+    Hal.w32(0x204804, 0)
+    focus_win(1)
+}
+
+@overflow(wrap)
 fn note_load() needs { Hal } {
-    let nm = Hal.str_ptr(19)
-    let slot = fs_find(nm, 8)
+    let slot = fs_find(0x204810, cstr_len(0x204810))
+    if slot < 0 {
+        slot = fs_find(Hal.str_ptr(19), 8)
+    }
     if slot < 0 {
         slot = fs_find(Hal.str_ptr(21), 10)
     }
     if slot >= 0 {
-        let base = fs_slot_addr(slot.to_u32())
-        let sz = Hal.r32(base + 20)
-        let i: u32 = 0
-        while i < sz && i < 1800 {
-            Hal.w8(0x204000 + i.to_u64(), Hal.r8(base + 24 + i.to_u64()))
-            i += 1
-        }
-        Hal.w8(0x204000 + i.to_u64(), 0)
-        Hal.w32(0x204800, i)
-        Hal.w32(0x204804, 0)
-        st_w32(52, 1)
+        note_open_slot(slot.to_u32())
     }
 }
 
@@ -899,9 +1142,9 @@ fn draw_taskbar() needs { Hal } {
 
     let focused = top_visible_win()
     let id: u32 = 0
-    while id < 4 {
-        let bx: i32 = if id == 0 { 128 } else if id == 1 { 200 } else if id == 2 { 290 } else { 354 }
-        let bw: i32 = if id == 0 { 64 } else if id == 1 { 82 } else if id == 2 { 56 } else { 82 }
+    while id < 5 {
+        let bx: i32 = if id == 0 { 124 } else if id == 1 { 190 } else if id == 2 { 274 } else if id == 3 { 334 } else { 418 }
+        let bw: i32 = if id == 0 { 60 } else if id == 1 { 78 } else if id == 2 { 54 } else if id == 3 { 78 } else { 60 }
         let is_vis = win_vis(id) != 0
         let is_foc = focused == id.to_i32()
         let bg: u32 = if is_foc { 4 } else if is_vis { 3 } else { 2 }
@@ -979,7 +1222,7 @@ fn draw_notepad_body(wx: i32, wy: i32, ww: i32, focused: u32) needs { Hal } {
     draw_btn(wx + 74, wy + 33, 56, 22, 3, 8, 37, 10)
     draw_btn(wx + 138, wy + 33, 46, 22, 3, 8, 38, 11)
 
-    let _ = draw_str_id(wx + 200, wy + 36, 19, 11, 10)
+    let _ = draw_cstr(wx + 200, wy + 36, 0x204810, 11, 14)
     let nlen = Hal.r32(0x204800)
     if Hal.r32(0x204804) != 0 {
         let _ = draw_str_id(wx + ww - 70, wy + 36, 20, 12, 8)
@@ -1082,7 +1325,7 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     buf_id(28)
     let _ = draw_buf(x, y + 128, 9, 29)
 
-    // RAMFS count + live Uptime HH:MM:SS
+    // Disk count + live Uptime HH:MM:SS
     buf_reset()
     buf_id(29)
     buf_u64(fs_count().to_u64())
@@ -1090,6 +1333,46 @@ fn draw_sysinfo_body(wx: i32, wy: i32) needs { Hal } {
     buf_id(17)
     buf_up_hms()
     let _ = draw_buf(x, y + 152, 12, 29)
+}
+
+@overflow(wrap)
+fn draw_files_body(wx: i32, wy: i32, ww: i32) needs { Hal } {
+    Hal.fill_rect(wx + 1, wy + 29, ww - 2, 30, 17)
+    Hal.fill_rect(wx + 1, wy + 59, ww - 2, 1, 8)
+    draw_btn(wx + 10, wy + 33, 56, 22, 4, 9, 50, 10)
+    if st_r32(92) != 0 {
+        let _ = draw_str_id(wx + 76, wy + 36, 51, 12, 10)
+    }
+    buf_reset()
+    buf_u64(fs_count().to_u64())
+    buf_id(42)
+    if st_r32(80) != 0 { buf_id(67) } else { buf_id(55) }
+    let _ = draw_buf(wx + ww - 130, wy + 36, 11, 14)
+
+    let row_idx: i32 = 0
+    let s: u32 = 0
+    while s < 16 && row_idx < 15 {
+        let base = fs_slot_addr(s)
+        if Hal.r32(base + 16) != 0 {
+            let ry = wy + 66 + row_idx * 22
+            let rbg: u32 = if (row_idx & 1) == 0 { 7 } else { 6 }
+            Hal.fill_rect(wx + 6, ry, ww - 12, 20, rbg)
+            let _ = draw_cstr(wx + 12, ry + 2, base, 10, 15)
+            buf_reset()
+            buf_u64(Hal.r32(base + 20).to_u64())
+            buf_id(28)
+            let _ = draw_buf(wx + 168, ry + 2, 11, 8)
+            let persisted = Hal.r32(base + 2024) != 0
+            let _ = draw_str_id(wx + 244, ry + 2, if persisted { 54 } else { 55 }, if persisted { 12 } else { 13 }, 7)
+            draw_btn(wx + 308, ry + 1, 48, 18, 4, 9, 52, 10)
+            draw_btn(wx + 362, ry + 1, 44, 18, 14, 8, 53, 10)
+            row_idx += 1
+        }
+        s += 1
+    }
+    if row_idx == 0 {
+        let _ = draw_str_id(wx + 14, wy + 72, 36, 11, 10)
+    }
 }
 
 @overflow(wrap)
@@ -1111,7 +1394,8 @@ fn draw_window(id: u32, focused: u32) needs { Hal } {
     if id == 0 { draw_shell_body(wx, wy, wh, focused) }
     else if id == 1 { draw_notepad_body(wx, wy, ww, focused) }
     else if id == 2 { draw_calc_body(wx, wy, ww) }
-    else { draw_sysinfo_body(wx, wy) }
+    else if id == 3 { draw_sysinfo_body(wx, wy) }
+    else { draw_files_body(wx, wy, ww) }
 }
 
 @overflow(wrap)
@@ -1119,7 +1403,7 @@ fn render_all() needs { Hal } {
     draw_desktop()
     let top_id = top_visible_win()
     let zi: u32 = 0
-    while zi < 4 {
+    while zi < 5 {
         let id = z_get(zi)
         if win_vis(id) != 0 {
             draw_window(id, if id.to_i32() == top_id { 1 } else { 0 })
@@ -1168,6 +1452,35 @@ fn handle_app_click(id: u32, rx: i32, ry: i32) needs { Hal } {
             }
             r += 1
         }
+    } else if id == 4 {
+        // Files manager toolbar & rows
+        if ry >= 33 && ry < 55 && rx >= 10 && rx < 66 {
+            let _ = fs_sync()
+            st_w32(92, 1)
+            st_w32(52, 1)
+            return
+        }
+        if ry >= 66 {
+            let target_row = Hal.sdiv((ry - 66).to_i64(), 22).to_i32()
+            let row_idx: i32 = 0
+            let s: u32 = 0
+            while s < 16 {
+                let base = fs_slot_addr(s)
+                if Hal.r32(base + 16) != 0 {
+                    if row_idx == target_row {
+                        if rx >= 362 && rx < 406 {
+                            let _ = fs_remove(base, cstr_len(base))
+                            st_w32(52, 1)
+                        } else {
+                            note_open_slot(s)
+                        }
+                        return
+                    }
+                    row_idx += 1
+                }
+                s += 1
+            }
+        }
     }
 }
 
@@ -1175,15 +1488,16 @@ fn handle_app_click(id: u32, rx: i32, ry: i32) needs { Hal } {
 fn handle_mouse_click(mx: i32, my: i32) needs { Hal } {
     if my < 32 {
         if my >= 4 && my <= 28 {
-            if mx >= 128 && mx < 192 { focus_win(0) }
-            else if mx >= 200 && mx < 282 { focus_win(1) }
-            else if mx >= 290 && mx < 346 { focus_win(2) }
-            else if mx >= 354 && mx < 436 { focus_win(3) }
+            if mx >= 124 && mx < 184 { focus_win(0) }
+            else if mx >= 190 && mx < 268 { focus_win(1) }
+            else if mx >= 274 && mx < 328 { focus_win(2) }
+            else if mx >= 334 && mx < 412 { focus_win(3) }
+            else if mx >= 418 && mx < 478 { focus_win(4) }
         }
         return
     }
 
-    let zi: i32 = 3
+    let zi: i32 = 4
     while zi >= 0 {
         let id = z_get(zi.to_u32())
         if win_vis(id) != 0 {
@@ -1344,26 +1658,32 @@ pub fn main() {
     provide { Hal } {
         Hal.ps2_init()
 
-        // Init mouse, drag=-1, calc fresh=1, Z-order [Notepad, Calc, SysInfo, Shell(top)]
+        // Init mouse, drag=-1, calc fresh=1, Z-order [Files, Notepad, Calc, SysInfo, Shell(top)]
         st_wi32(0, 400)
         st_wi32(4, 300)
         st_wi32(28, -1)
         Hal.w32(0x206014, 1)
-        z_set(0, 1)
-        z_set(1, 2)
-        z_set(2, 3)
-        z_set(3, 0)
+        z_set(0, 4)
+        z_set(1, 1)
+        z_set(2, 2)
+        z_set(3, 3)
+        z_set(4, 0)
 
-        // Pre-seed RAMFS with README.TXT
-        let rn = Hal.str_ptr(21)
-        let rc = Hal.str_ptr(22)
-        let _ = fs_write(rn, cstr_len(rn), rc, cstr_len(rc))
+        // Default Notepad filename -> NOTE.TXT
+        note_set_name_cstr(Hal.str_ptr(19))
+
+        // Init multitasking task table
+        task_init()
+
+        // Load or auto-format persistent RattusFS v1 on primary ATA PIO disk (LBA 63..127)
+        fs_boot_load()
 
         // Clean non-overlapping 800x600 desktop showcase
-        win_init(0, 20, 48, 452, 528, 1, 1)    // Shell (focused)
-        win_init(1, 124, 76, 480, 392, 0, 2)   // Notepad (1 click on taskbar)
-        win_init(2, 488, 284, 292, 292, 1, 3)  // Calc
-        win_init(3, 488, 48, 292, 220, 1, 4)   // SysInfo
+        win_init(0, 16, 44, 456, 540, 1, 1)    // Shell (focused)
+        win_init(1, 124, 72, 480, 392, 0, 2)   // Notepad (1 click on taskbar)
+        win_init(2, 488, 288, 296, 296, 1, 3)  // Calc
+        win_init(3, 488, 44, 296, 232, 1, 4)   // SysInfo
+        win_init(4, 64, 76, 420, 412, 0, 49)   // Files (1 click on taskbar)
 
         // Startup Shell banner
         sh_push_id(5, 9)
@@ -1374,35 +1694,73 @@ pub fn main() {
         Hal.w64(0x200040, rtc0)
         st_w32(56, (rtc0 & 0xFF).to_u32())
 
+        sched_enter(0)
         render_all()
 
-        let poll_div: u32 = 0
+        // Enable real 64-bit IDT, 8259 PIC remap, PIT 100 Hz timer, IRQ1/IRQ12, int 0x80
+        Hal.irq_init()
+
+        // Trigger initial SYS_YIELD syscall via int 0x80
+        let _ = Hal.syscall(2, 0, 0, 0)
+
+        let bg_div: u32 = 0
         while true {
-            let status = Hal.inb(0x64)
-            if (status & 1) != 0 {
-                let data = Hal.inb(0x60)
-                if (status & 0x20) != 0 {
-                    handle_mouse_byte(data)
-                } else {
-                    handle_key_byte(data)
-                }
-            } else {
-                poll_div += 1
-                if poll_div >= 4096 {
-                    poll_div = 0
+            let did_work: u32 = 0
+
+            // Task 1: shell (drain IRQ1 keyboard & IRQ12 mouse ring buffers)
+            while Hal.vr32(0x208020) != Hal.vr32(0x208024) {
+                sched_enter(1)
+                let tail = Hal.vr32(0x208024) & 0xFF
+                let sc = Hal.vr8(0x208100 + tail.to_u64())
+                Hal.vw32(0x208024, (tail + 1) & 0xFF)
+                handle_key_byte(sc)
+                did_work = 1
+            }
+
+            while Hal.vr32(0x208028) != Hal.vr32(0x20802C) {
+                sched_enter(1)
+                let tail = Hal.vr32(0x20802C) & 0xFF
+                let mb = Hal.vr8(0x208200 + tail.to_u64())
+                Hal.vw32(0x20802C, (tail + 1) & 0xFF)
+                handle_mouse_byte(mb)
+                did_work = 1
+            }
+
+            // Task 2: sysmon & Task 3: bg_worker (driven by 100 Hz PIT IRQ0)
+            if Hal.vr32(0x208018) != 0 {
+                Hal.vw32(0x208018, 0)
+                sched_enter(2)
+                let ticks = Hal.vr64(0x208000)
+                let sec = Hal.udiv(ticks, 100).to_u32()
+                if sec != st_r32(88) {
+                    st_w32(88, sec)
+                    st_w32(60, sec)
                     let rtc = Hal.rtc_read()
-                    let sec = (rtc & 0xFF).to_u32()
-                    if sec != st_r32(56) {
-                        Hal.w64(0x200040, rtc)
-                        st_w32(56, sec)
-                        st_w32(60, st_r32(60) + 1)
-                        st_w32(52, 1)
-                    }
+                    Hal.w64(0x200040, rtc)
+                    st_w32(56, (rtc & 0xFF).to_u32())
+                    st_w32(52, 1)
                 }
-                if st_r32(52) != 0 {
-                    render_all()
+                sched_enter(3)
+                st_w32(96, st_r32(96) + 1)
+                bg_div += 1
+                if bg_div >= 10 {
+                    bg_div = 0
+                    let _ = Hal.syscall(2, 0, 0, 0)
                 }
-                Hal.pause()
+                did_work = 1
+            }
+
+            // Task 0: compositor (dirty redraw)
+            if st_r32(52) != 0 {
+                sched_enter(0)
+                render_all()
+                did_work = 1
+            }
+
+            // Task 4: idle (sleep until next hardware interrupt)
+            if did_work == 0 {
+                sched_enter(4)
+                Hal.hlt_wait()
             }
         }
     }

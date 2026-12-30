@@ -10,9 +10,15 @@ Package {
             "hal_w32",
             "hal_r64",
             "hal_w64",
+            "hal_vr8",
+            "hal_vr32",
+            "hal_vw32",
+            "hal_vr64",
+            "hal_vw64",
             "hal_inb",
             "hal_outb",
             "hal_pause",
+            "hal_hlt_wait",
             "hal_halt",
             "hal_reboot",
             "hal_udiv",
@@ -26,7 +32,11 @@ Package {
             "hal_scancode",
             "hal_ps2_init",
             "hal_rtc_read",
-            "hal_str_ptr"
+            "hal_str_ptr",
+            "hal_irq_init",
+            "hal_syscall",
+            "hal_ata_read",
+            "hal_ata_write"
         ]
     }
 }

@@ -70,11 +70,20 @@ global hal_scancode
 global hal_ps2_init
 global hal_rtc_read
 global hal_str_ptr
+global hal_irq_init
+global hal_syscall
+global hal_ata_read
+global hal_ata_write
 
 BACKBUF   equ 0x400000
 SCR_W     equ 800
 SCR_H     equ 600
 BB_STRIDE equ 3200
+TASK_TBL  equ 0x207000
+IRQ_STATE equ 0x208000
+KBD_RING  equ 0x208100
+MOU_RING  equ 0x208200
+IDT_ADDR  equ 0x209000
 
 hal_halt:
     mov dx, 0x604
@@ -202,6 +211,7 @@ hal_scancode:
 .done:
     ret
 
+; ============================================================================
 hal_ps2_init:
     mov ecx, 64
 .drain0:
@@ -220,7 +230,8 @@ hal_ps2_init:
     out 0x64, al
     call .wait_out
     in al, 0x60
-    and al, 0xCC
+    and al, 0xCF
+    or al, 0x43
     mov r8b, al
 
     call .wait_in
@@ -353,7 +364,591 @@ hal_str_ptr:
 .done:
     ret
 
+; ============================================================================
+; Stage 6: 64-bit IDT, Exception Panic Screen, 8259 PIC, PIT 100 Hz, Syscall
+; ============================================================================
+
+set_idt_gate:
+    ; rdi = vector (0..255), rax = handler addr, dl = type_attr
+    mov rcx, rdi
+    shl rcx, 4
+    add rcx, IDT_ADDR
+    mov [rcx], ax                  ; offset 0..15
+    mov word [rcx + 2], 0x0008     ; kernel code selector
+    mov byte [rcx + 4], 0          ; IST = 0
+    mov [rcx + 5], dl              ; type_attr (0x8E or 0xEE)
+    mov r8, rax
+    shr r8, 16
+    mov [rcx + 6], r8w             ; offset 16..31
+    shr r8, 16
+    mov [rcx + 8], r8d             ; offset 32..63
+    mov dword [rcx + 12], 0        ; reserved
+    ret
+
+hal_irq_init:
+    cli
+    ; 1. Fill all 256 IDT entries with spurious handler
+    xor edi, edi
+    lea rax, [rel isr_spurious]
+    mov dl, 0x8E
+.fill_spurious:
+    call set_idt_gate
+    inc edi
+    cmp edi, 256
+    jb .fill_spurious
+
+    ; 2. Install CPU exception stubs 0..31
+    xor edi, edi
+    lea rsi, [rel exc_stub_table]
+.fill_exc:
+    mov rax, [rsi + rdi * 8]
+    mov dl, 0x8E
+    call set_idt_gate
+    inc edi
+    cmp edi, 32
+    jb .fill_exc
+
+    ; 3. Install hardware IRQs (32=PIT, 33=KBD, 44=MOUSE) and syscall (0x80)
+    mov edi, 32
+    lea rax, [rel isr_irq0]
+    mov dl, 0x8E
+    call set_idt_gate
+
+    mov edi, 33
+    lea rax, [rel isr_irq1]
+    mov dl, 0x8E
+    call set_idt_gate
+
+    mov edi, 44
+    lea rax, [rel isr_irq12]
+    mov dl, 0x8E
+    call set_idt_gate
+
+    mov edi, 0x80
+    lea rax, [rel isr_syscall]
+    mov dl, 0xEE
+    call set_idt_gate
+
+    ; 4. Load IDTR
+    lidt [rel idtr_desc]
+
+    ; 5. Program PIT channel 0 to 100 Hz (1193182 / 100 ~= 11932 = 0x2E9C)
+    mov al, 0x36
+    out 0x43, al
+    mov al, 0x9C
+    out 0x40, al
+    mov al, 0x2E
+    out 0x40, al
+
+    ; 6. Remap 8259 PIC (Master -> 0x20..0x27, Slave -> 0x28..0x2F)
+    mov al, 0x11
+    out 0x20, al
+    out 0x80, al
+    out 0xA0, al
+    out 0x80, al
+
+    mov al, 0x20
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x28
+    out 0xA1, al
+    out 0x80, al
+
+    mov al, 0x04
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x02
+    out 0xA1, al
+    out 0x80, al
+
+    mov al, 0x01
+    out 0x21, al
+    out 0x80, al
+    out 0xA1, al
+    out 0x80, al
+
+    ; Unmask IRQ0 (PIT), IRQ1 (KBD), IRQ2 (cascade) on Master; IRQ12 (Mouse) on Slave
+    mov al, 0xF8
+    out 0x21, al
+    mov al, 0xEF
+    out 0xA1, al
+
+    sti
+    ret
+
+isr_spurious:
+    iretq
+
+isr_irq0:
+    push rax
+    push rcx
+    inc qword [IRQ_STATE]              ; pit_ticks++
+    mov dword [IRQ_STATE + 0x18], 1    ; sched_need_resched = 1
+    mov eax, [IRQ_STATE + 0x1C]        ; active_task_slot
+    and eax, 7
+    shl eax, 6
+    inc qword [TASK_TBL + 8 + rax]     ; active task ticks++
+    mov al, 0x20
+    out 0x20, al
+    pop rcx
+    pop rax
+    iretq
+
+isr_irq1:
+    push rax
+    push rcx
+    in al, 0x60
+    mov ecx, [IRQ_STATE + 0x20]        ; kbd_head
+    and ecx, 0xFF
+    mov [KBD_RING + rcx], al
+    inc cl
+    movzx ecx, cl
+    mov [IRQ_STATE + 0x20], ecx
+    inc qword [IRQ_STATE + 0x08]       ; irq1_count++
+    mov al, 0x20
+    out 0x20, al
+    pop rcx
+    pop rax
+    iretq
+
+isr_irq12:
+    push rax
+    push rcx
+    in al, 0x60
+    mov ecx, [IRQ_STATE + 0x28]        ; mouse_head
+    and ecx, 0xFF
+    mov [MOU_RING + rcx], al
+    inc cl
+    movzx ecx, cl
+    mov [IRQ_STATE + 0x28], ecx
+    inc qword [IRQ_STATE + 0x10]       ; irq12_count++
+    mov al, 0x20
+    out 0xA0, al
+    out 0x20, al
+    pop rcx
+    pop rax
+    iretq
+
+; Minimal int 0x80 syscall handler:
+; rax = num: 0=SYS_WRITE(buf=rdi,len=rsi), 1=SYS_READ(dst=rdi), 2=SYS_YIELD, 3=SYS_EXIT(slot=rdi), 4=SYS_GETPID
+isr_syscall:
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    inc qword [IRQ_STATE + 0x30]       ; syscall_count++
+    test rax, rax
+    jz .sys_write
+    cmp rax, 1
+    je .sys_read
+    cmp rax, 2
+    je .sys_yield
+    cmp rax, 3
+    je .sys_exit
+    cmp rax, 4
+    je .sys_getpid
+    mov rax, -1
+    jmp .sys_ret
+.sys_write:
+    mov rcx, rsi
+    mov rsi, rdi
+    mov dx, 0x3F8
+    test rcx, rcx
+    jz .sw_done
+.sw_loop:
+    lodsb
+    out dx, al
+    dec rcx
+    jnz .sw_loop
+.sw_done:
+    mov rax, [rsp + 16]                ; return original rsi (len)
+    jmp .sys_ret
+.sys_read:
+    mov eax, [IRQ_STATE + 0x20]        ; kbd_head
+    mov ecx, [IRQ_STATE + 0x24]        ; kbd_tail
+    cmp eax, ecx
+    je .sr_empty
+    and ecx, 0xFF
+    mov al, [KBD_RING + rcx]
+    mov [rdi], al
+    inc cl
+    movzx ecx, cl
+    mov [IRQ_STATE + 0x24], ecx
+    mov eax, 1
+    jmp .sys_ret
+.sr_empty:
+    xor eax, eax
+    jmp .sys_ret
+.sys_yield:
+    mov dword [IRQ_STATE + 0x18], 1
+    mov rax, [IRQ_STATE]               ; return pit_ticks
+    jmp .sys_ret
+.sys_exit:
+    cmp rdi, 3
+    jb .se_done
+    cmp rdi, 8
+    jae .se_done
+    shl rdi, 6
+    mov dword [TASK_TBL + 4 + rdi], 3  ; SLEEP
+.se_done:
+    xor eax, eax
+    jmp .sys_ret
+.sys_getpid:
+    mov eax, [IRQ_STATE + 0x1C]
+    inc eax
+.sys_ret:
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    iretq
+
+hal_syscall:
+    ; rdi=num, rsi=a1, rdx=a2, rcx=a3 -> rax=num, rdi=a1, rsi=a2, rdx=a3
+    mov rax, rdi
+    mov rdi, rsi
+    mov rsi, rdx
+    mov rdx, rcx
+    int 0x80
+    ret
+
+; Self-contained 64-bit CPU Exception Panic Screen (zero Blood dependency!)
+%macro EXC_NOERR 1
+exc_stub_%1:
+    push qword 0
+    push qword %1
+    jmp exc_common
+%endmacro
+
+%macro EXC_ERR 1
+exc_stub_%1:
+    push qword %1
+    jmp exc_common
+%endmacro
+
+EXC_NOERR 0
+EXC_NOERR 1
+EXC_NOERR 2
+EXC_NOERR 3
+EXC_NOERR 4
+EXC_NOERR 5
+EXC_NOERR 6
+EXC_NOERR 7
+EXC_ERR   8
+EXC_NOERR 9
+EXC_ERR   10
+EXC_ERR   11
+EXC_ERR   12
+EXC_ERR   13
+EXC_ERR   14
+EXC_NOERR 15
+EXC_NOERR 16
+EXC_ERR   17
+EXC_NOERR 18
+EXC_NOERR 19
+EXC_NOERR 20
+EXC_ERR   21
+EXC_NOERR 22
+EXC_NOERR 23
+EXC_NOERR 24
+EXC_NOERR 25
+EXC_NOERR 26
+EXC_NOERR 27
+EXC_NOERR 28
+EXC_NOERR 29
+EXC_NOERR 30
+EXC_NOERR 31
+
+exc_common:
+    cli
+    mov r12, [rsp]          ; vector
+    mov r13, [rsp + 8]      ; error code
+    mov r14, [rsp + 16]     ; faulting RIP
+    mov r15, cr2            ; faulting CR2
+    mov [IRQ_STATE + 0x38], r12
+    and rsp, -16
+
+    ; Deep crimson background + dark bordered panic box
+    xor edi, edi
+    xor esi, esi
+    mov edx, SCR_W
+    mov ecx, SCR_H
+    mov r8d, 18
+    call hal_fill_rect
+
+    mov edi, 80
+    mov esi, 140
+    mov edx, 640
+    mov ecx, 240
+    mov r8d, 5
+    call hal_fill_rect
+
+    ; Title + diagnostic lines (both framebuffer & COM1 serial)
+    mov r8d, 110
+    mov r9d, 165
+    lea rsi, [rel panic_hdr]
+    call .panic_str
+
+    mov r8d, 110
+    mov r9d, 205
+    lea rsi, [rel panic_vec]
+    call .panic_str
+    mov rax, r12
+    call .panic_hex
+
+    mov r8d, 110
+    mov r9d, 230
+    lea rsi, [rel panic_err]
+    call .panic_str
+    mov rax, r13
+    call .panic_hex
+
+    mov r8d, 110
+    mov r9d, 255
+    lea rsi, [rel panic_rip]
+    call .panic_str
+    mov rax, r14
+    call .panic_hex
+
+    mov r8d, 110
+    mov r9d, 280
+    lea rsi, [rel panic_cr2]
+    call .panic_str
+    mov rax, r15
+    call .panic_hex
+
+    mov r8d, 110
+    mov r9d, 320
+    lea rsi, [rel panic_hlt]
+    call .panic_str
+
+    xor edi, edi
+    xor esi, esi
+    mov edx, SCR_W
+    mov ecx, SCR_H
+    call hal_blit_rect
+.panic_hang:
+    cli
+    hlt
+    jmp .panic_hang
+
+.panic_ch:
+    ; al=char, r8d=x, r9d=y (clobbers rax,rcx,rdx,rdi,r10,r11)
+    push rsi
+    mov dx, 0x3F8
+    out dx, al
+    movzx esi, al
+    shl esi, 4
+    add esi, 0x6000
+    xor ecx, ecx
+.pc_row:
+    movzx edx, byte [rsi + rcx]
+    lea r10d, [r9d + ecx]
+    imul r10d, BB_STRIDE
+    lea r10, [BACKBUF + r10 + r8 * 4]
+    mov edi, 8
+.pc_col:
+    test dl, 0x80
+    jz .pc_skip
+    mov dword [r10], 0x00FFFFFF
+.pc_skip:
+    shl dl, 1
+    add r10, 4
+    dec edi
+    jnz .pc_col
+    inc ecx
+    cmp ecx, 16
+    jb .pc_row
+    add r8d, 9
+    pop rsi
+    ret
+
+.panic_str:
+    lodsb
+    test al, al
+    jz .ps_done
+    call .panic_ch
+    jmp .panic_str
+.ps_done:
+    mov dx, 0x3F8
+    mov al, 10
+    out dx, al
+    ret
+
+.panic_hex:
+    mov rbx, rax
+    mov ebp, 16
+.ph_loop:
+    rol rbx, 4
+    mov al, bl
+    and al, 0x0F
+    add al, '0'
+    cmp al, '9'
+    jbe .ph_emit
+    add al, 7
+.ph_emit:
+    call .panic_ch
+    dec ebp
+    jnz .ph_loop
+    mov dx, 0x3F8
+    mov al, 10
+    out dx, al
+    ret
+
+; ============================================================================
+; Stage 7: Primary ATA PIO LBA28 Driver (0x1F0..0x1F7, Polling w/ nIEN)
+; ============================================================================
+
+ata_wait_not_bsy:
+    mov dx, 0x1F7
+    mov ecx, 0x100000
+.awb_loop:
+    in al, dx
+    test al, 0x80
+    jz .awb_ok
+    pause
+    dec ecx
+    jnz .awb_loop
+    stc
+    ret
+.awb_ok:
+    clc
+    ret
+
+ata_wait_drq:
+    mov dx, 0x1F7
+    mov ecx, 0x100000
+.awd_loop:
+    in al, dx
+    test al, 0x21            ; ERR or DF
+    jnz .awd_fail
+    test al, 0x80            ; BSY
+    jnz .awd_next
+    test al, 0x08            ; DRQ
+    jnz .awd_ok
+.awd_next:
+    pause
+    dec ecx
+    jnz .awd_loop
+.awd_fail:
+    stc
+    ret
+.awd_ok:
+    clc
+    ret
+
+ata_setup:
+    ; edi = LBA28, r10b = command (0x20 read / 0x30 write)
+    mov dx, 0x1F7
+    in al, dx
+    cmp al, 0xFF
+    je .as_fail
+
+    ; Disable ATA IRQ (nIEN=1)
+    mov dx, 0x3F6
+    mov al, 0x02
+    out dx, al
+
+    call ata_wait_not_bsy
+    jc .as_fail
+
+    ; Primary Master + LBA + bits 24..27
+    mov eax, edi
+    shr eax, 24
+    and al, 0x0F
+    or al, 0xE0
+    mov dx, 0x1F6
+    out dx, al
+
+    ; 400ns settle delay
+    mov dx, 0x3F6
+    in al, dx
+    in al, dx
+    in al, dx
+    in al, dx
+
+    mov dx, 0x1F2
+    mov al, 1                ; 1 sector
+    out dx, al
+    mov dx, 0x1F3
+    mov eax, edi
+    out dx, al
+    mov dx, 0x1F4
+    shr eax, 8
+    out dx, al
+    mov dx, 0x1F5
+    shr eax, 8
+    out dx, al
+    mov dx, 0x1F7
+    mov al, r10b
+    out dx, al
+
+    call ata_wait_drq
+    jc .as_fail
+    clc
+    ret
+.as_fail:
+    stc
+    ret
+
+hal_ata_read:
+    ; edi = LBA28, rsi = dst buffer (512 B) -> rax = 1 ok, 0 fail
+    mov r10b, 0x20
+    call ata_setup
+    jc .ar_fail
+    mov rdi, rsi
+    mov dx, 0x1F0
+    mov ecx, 256
+    cld
+    rep insw
+    mov eax, 1
+    ret
+.ar_fail:
+    xor eax, eax
+    ret
+
+hal_ata_write:
+    ; edi = LBA28, rsi = src buffer (512 B) -> rax = 1 ok, 0 fail
+    mov r10b, 0x30
+    call ata_setup
+    jc .aw_fail
+    mov dx, 0x1F0
+    mov ecx, 256
+    cld
+.aw_pio:
+    lodsw
+    out dx, ax
+    loop .aw_pio
+    ; Flush write cache
+    mov dx, 0x1F7
+    mov al, 0xE7
+    out dx, al
+    call ata_wait_not_bsy
+    mov eax, 1
+    ret
+.aw_fail:
+    xor eax, eax
+    ret
+
 section .rodata.hal
+idtr_desc:
+    dw 4095
+    dq IDT_ADDR
+
+exc_stub_table:
+    %assign i 0
+    %rep 32
+        dq exc_stub_%+ i
+        %assign i i+1
+    %endrep
+
+panic_hdr: db "*** RATTUS OS KERNEL PANIC ***", 0
+panic_vec: db "EXCEPTION VEC: 0x", 0
+panic_err: db "ERROR CODE:    0x", 0
+panic_rip: db "FAULTING RIP:  0x", 0
+panic_cr2: db "CR2 ADDRESS:   0x", 0
+panic_hlt: db "SYSTEM HALTED.", 0
+
 null_idt:
     dw 0
     dq 0
@@ -377,6 +972,7 @@ palette:
     dd 0x0005080F   ; 15 Drop shadow & cursor outline
     dd 0x00FFFFFF   ; 16 Pure white cursor fill
     dd 0x001A2538   ; 17 Toolbar strip
+    dd 0x007F1D1D   ; 18 Panic crimson
 
 cursor_bitmap:
     dd (0x8000 << 16) | 0x0000
@@ -414,31 +1010,31 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 1.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 2.0 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
-    db "help ver mem cpu ls cat write rm", 0                  ; 7
-    db "uptime date cls reboot halt", 0                       ; 8
+    db "help ver mem cpu ps df sync", 0                       ; 7
+    db "ls cat write rm uptime date cls reboot halt", 0        ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 1.0 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + NASM HAL", 0                     ; 11
+    db "OS:   Rattus OS 2.0 (x86-64)", 0                      ; 10
+    db "Kern: Blood 0.0.28 + IDT/ATA", 0                      ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
     db "GFX:  800x600x32 VBE LFB", 0                          ; 15
-    db "Img:  ", 0                                            ; 16
+    db "Core: ", 0                                            ; 16
     db "Up ", 0                                               ; 17
     db "Save", 0                                              ; 18
     db "NOTE.TXT", 0                                          ; 19
     db "Saved!", 0                                            ; 20
     db "README.TXT", 0                                        ; 21
-    db "Rattus OS 1.0 - 64-bit Graphical Desktop OS", 10, "Kernel in Blood 0.0.28 + bare-metal x86-64 HAL.", 10, "Built by Gemini + Antigravity.", 0 ; 22
+    db "Rattus OS 2.0 - 64-bit Graphical Desktop OS", 10, "Blood 0.0.28 + IDT/PIC/PIT + ATA PIO.", 10, "Built by Gemini + Antigravity.", 0 ; 22
     db "Not found.", 0                                        ; 23
     db "Usage: cat <file> | write <file> <text>", 0           ; 24
     db " MB (E820: ", 0                                       ; 25
     db " regs", 0                                             ; 26
     db " B / ", 0                                             ; 27
     db " B", 0                                                ; 28
-    db "FS:   ", 0                                            ; 29
+    db "Disk: ", 0                                            ; 29
     db "Wrote ", 0                                            ; 30
     db "Removed.", 0                                          ; 31
     db "RAMFS full.", 0                                       ; 32
@@ -458,3 +1054,36 @@ str_pool:
     db "  0x", 0                                              ; 46
     db " (", 0                                                ; 47
     db "Type here. Click Save -> NOTE.TXT", 0                 ; 48
+    db "Files", 0                                             ; 49
+    db "Sync", 0                                              ; 50
+    db "Synced!", 0                                           ; 51
+    db "Open", 0                                              ; 52
+    db "Del", 0                                               ; 53
+    db "[DISK]", 0                                            ; 54
+    db "[RAM]", 0                                             ; 55
+    db "compositor", 0                                        ; 56
+    db "shell", 0                                             ; 57
+    db "sysmon", 0                                            ; 58
+    db "bg_worker", 0                                         ; 59
+    db "idle", 0                                              ; 60
+    db "RUN", 0                                               ; 61
+    db "READY", 0                                             ; 62
+    db "SLEEP", 0                                             ; 63
+    db "PID NAME       STATE TICKS", 0                        ; 64
+    db "FS: RattusFS v1 (ATA PIO LBA 63..127)", 0             ; 65
+    db "FS: RAMFS only (no ATA)", 0                           ; 66
+    db "ATA PIO", 0                                           ; 67
+    db "No ATA disk.", 0                                      ; 68
+    db "IRQ0=", 0                                             ; 69
+    db " IRQ1=", 0                                            ; 70
+    db " IRQ12=", 0                                           ; 71
+    db " SYS=", 0                                             ; 72
+    db " ticks @100Hz)", 0                                    ; 73
+    db "Synced ", 0                                           ; 74
+    db " files (sync #", 0                                    ; 75
+    db "Files: ", 0                                           ; 76
+    db " Used: ", 0                                           ; 77
+    db " B / 32000 B", 0                                      ; 78
+    db "Core: ", 0                                            ; 79
+    db " B  Disk: 65536 B  Syncs: ", 0                        ; 80
+    db "FREE", 0                                              ; 81

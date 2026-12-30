@@ -60,7 +60,42 @@ define available_externally void @hal_outb(i16 zeroext %port, i8 zeroext %v) alw
 }
 
 define available_externally void @hal_pause() alwaysinline nounwind {
-  call void asm sideeffect "pause", "~{dirflag},~{fpsr},~{flags}"()
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+}
+
+define available_externally void @hal_hlt_wait() alwaysinline nounwind {
+  call void asm sideeffect "sti; hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+}
+
+define available_externally zeroext i8 @hal_vr8(i64 %a) alwaysinline nounwind {
+  %p = inttoptr i64 %a to ptr
+  %v = load volatile i8, ptr %p, align 1
+  ret i8 %v
+}
+
+define available_externally i32 @hal_vr32(i64 %a) alwaysinline nounwind {
+  %p = inttoptr i64 %a to ptr
+  %v = load volatile i32, ptr %p, align 1
+  ret i32 %v
+}
+
+define available_externally void @hal_vw32(i64 %a, i32 %v) alwaysinline nounwind {
+  %p = inttoptr i64 %a to ptr
+  store volatile i32 %v, ptr %p, align 1
+  ret void
+}
+
+define available_externally i64 @hal_vr64(i64 %a) alwaysinline nounwind {
+  %p = inttoptr i64 %a to ptr
+  %v = load volatile i64, ptr %p, align 1
+  ret i64 %v
+}
+
+define available_externally void @hal_vw64(i64 %a, i64 %v) alwaysinline nounwind {
+  %p = inttoptr i64 %a to ptr
+  store volatile i64 %v, ptr %p, align 1
   ret void
 }
 

@@ -1,7 +1,7 @@
 # Rattus OS — Master Engineering & Size-Optimization Rules
 
 **Project:** Rattus OS — an ultra-tiny, real, bootable x86-64 operating system with a full graphical desktop (GUI), written from scratch in Blood + minimal bare-metal boot assembly.
-**Current Phase:** Stage 5 / v1.0 Complete & QEMU-Verified (**8,192 bytes / 8.0 KB / 16 sectors** — 180.0× smaller than KolibriOS).
+**Current Phase:** Stage 6 & 7 / v2.0 Complete & Judge-Verified (**11,264 bytes / 11.0 KB OS Core / 22 sectors** — 130.9× smaller than KolibriOS; 64.0 KB disk image with 32 KB persistent RattusFS v1 ATA PIO partition).
 **Transparency Rule:** If ever published publicly on GitHub, explicitly disclose that Rattus OS is AI-built / vibe-coded.
 
 ## Hard Rules (Every Commit & Every PR)
