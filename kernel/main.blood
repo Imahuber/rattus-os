@@ -1,0 +1,74 @@
+namespace rattus_kernel
+
+extern service Hal {
+    fn poke32(addr: u64, val: u32) = "hal_poke32"
+    fn outb(port: u16, val: u8) = "hal_outb"
+    fn halt() = "hal_halt"
+    fn fb_addr() -> u64 = "hal_fb_addr"
+    fn fb_width() -> u32 = "hal_fb_width"
+    fn fb_height() -> u32 = "hal_fb_height"
+    fn fb_pitch() -> u32 = "hal_fb_pitch"
+}
+
+@overflow(wrap)
+fn fill_rect(fb: u64, pitch: u32, x0: u32, y0: u32, w: u32, h: u32, color: u32) needs { Hal } {
+    let y: u32 = 0
+    while y < h {
+        let row_addr = fb + (y0 + y).to_u64() * pitch.to_u64() + x0.to_u64() * 4
+        let x: u32 = 0
+        while x < w {
+            Hal.poke32(row_addr + x.to_u64() * 4, color)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn serial_putc(c: u8) needs { Hal } {
+    Hal.outb(0x3F8, c)
+}
+
+@overflow(wrap)
+pub fn main() {
+    provide { Hal } {
+        let fb = Hal.fb_addr()
+        let width = Hal.fb_width()
+        let height = Hal.fb_height()
+        let pitch = Hal.fb_pitch()
+
+        // Desktop background (#10141C)
+        fill_rect(fb, pitch, 0, 0, width, height, 0x0010141C)
+        // Top taskbar (#1A202C) + 2px accent bar (#38BDF8)
+        fill_rect(fb, pitch, 0, 0, width, 28, 0x001A202C)
+        fill_rect(fb, pitch, 0, 28, width, 2, 0x0038BDF8)
+        // Minimal desktop window (#1E293B) with border (#38BDF8), titlebar (#0F172A), close button (#EF4444)
+        let wx: u32 = 160
+        let wy: u32 = 110
+        let ww: u32 = 480
+        let wh: u32 = 320
+        fill_rect(fb, pitch, wx - 1, wy - 1, ww + 2, wh + 2, 0x0038BDF8)
+        fill_rect(fb, pitch, wx, wy, ww, wh, 0x001E293B)
+        fill_rect(fb, pitch, wx, wy, ww, 26, 0x000F172A)
+        fill_rect(fb, pitch, wx + ww - 20, wy + 6, 14, 14, 0x00EF4444)
+
+        // Serial boot confirmation: "RATTUS OS M1 OK\n"
+        serial_putc(82)
+        serial_putc(65)
+        serial_putc(84)
+        serial_putc(84)
+        serial_putc(85)
+        serial_putc(83)
+        serial_putc(32)
+        serial_putc(79)
+        serial_putc(83)
+        serial_putc(32)
+        serial_putc(77)
+        serial_putc(49)
+        serial_putc(32)
+        serial_putc(79)
+        serial_putc(75)
+        serial_putc(10)
+
+        Hal.halt()
+    }
+}
