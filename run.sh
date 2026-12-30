@@ -7,5 +7,5 @@ fi
 exec qemu-system-x86_64 \
   -drive format=raw,file=build/rattus-os.img \
   -display gtk \
-  -name "Rattus OS 0.2 (3 KB Blood x86-64)" \
+  -name "Rattus OS 1.0 (8.0 KB Blood x86-64)" \
   -serial stdio

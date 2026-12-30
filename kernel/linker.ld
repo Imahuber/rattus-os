@@ -1,8 +1,7 @@
-ENTRY(stage2_entry)
+ENTRY(kernel_entry)
 SECTIONS {
-    . = 0x7E00;
-    .stage2 : { *(.stage2) }
-    .text : { *(.text.hal) *(.text*) }
+    . = 0x100000;
+    .text : { *(.text.entry) *(.text.hal) *(.text*) }
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }
     .bss : { *(.bss*) *(COMMON) }
