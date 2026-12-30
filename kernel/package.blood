@@ -29,9 +29,11 @@ Package {
             "hal_umod",
             "hal_sdiv",
             "hal_pal",
+            "hal_set_theme",
             "hal_fill_rect",
             "hal_blit_rect",
             "hal_font_row",
+            "hal_icon_row",
             "hal_cursor_row",
             "hal_scancode",
             "hal_ps2_init",
@@ -42,8 +44,7 @@ Package {
             "hal_exec_user",
             "hal_hello_ptr",
             "hal_hello_len",
-            "hal_ata_read",
-            "hal_ata_write"
+            "hal_ata_io"
         ]
     }
 }

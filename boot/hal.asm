@@ -56,6 +56,8 @@ kernel_entry:
     mov cl, 13
     rep movsb
 .go:
+    xor edi, edi
+    call hal_set_theme
     call rattus_blood_main
     jmp hal_halt
 
@@ -63,8 +65,10 @@ section .text.hal
 global hal_halt
 global hal_reboot
 global hal_pal
+global hal_set_theme
 global hal_fill_rect
 global hal_blit_rect
+global hal_icon_row
 global hal_cursor_row
 global hal_scancode
 global hal_ps2_init
@@ -75,13 +79,13 @@ global hal_syscall
 global hal_exec_user
 global hal_hello_ptr
 global hal_hello_len
-global hal_ata_read
-global hal_ata_write
+global hal_ata_io
 
 BACKBUF   equ 0x400000
 SCR_W     equ 800
 SCR_H     equ 600
 BB_STRIDE equ 3200
+RAM_PAL   equ 0x200200
 TASK_TBL  equ 0x207000
 IRQ_STATE equ 0x208000
 KBD_RING  equ 0x208100
@@ -119,8 +123,38 @@ hal_reboot:
 
 hal_pal:
     mov eax, edi
-    lea rcx, [rel palette]
-    mov eax, [rcx + rax * 4]
+    mov eax, [RAM_PAL + rax * 4]
+    ret
+
+hal_set_theme:
+    ; edi = theme_id (0=Platinum, 1=Graphite, 2=Amber, 3=Paper)
+    push rsi
+    push rdi
+    mov eax, edi
+    lea rsi, [rel palette]
+    mov edi, RAM_PAL
+    mov ecx, 23
+    cld
+    rep movsd
+    test eax, eax
+    jz .st_done
+    cmp eax, 3
+    ja .st_done
+    dec eax
+    imul eax, 40
+    lea rsi, [rel theme_overrides]
+    add rsi, rax
+    lea rdx, [rel theme_slots]
+    mov ecx, 10
+.st_loop:
+    movzx r8d, byte [rdx]
+    inc rdx
+    lodsd
+    mov [RAM_PAL + r8 * 4], eax
+    loop .st_loop
+.st_done:
+    pop rdi
+    pop rsi
     ret
 
 ; Shared rect clipper: clips (edi=x, esi=y, edx=w, ecx=h) -> CF=1 if empty, else clipped (edi,esi,edx,ecx) + r10=BACKBUF ptr
@@ -159,9 +193,7 @@ clip_rect:
 hal_fill_rect:
     call clip_rect
     jc .ret
-    mov r8d, r8d
-    lea r9, [rel palette]
-    mov eax, [r9 + r8 * 4]
+    mov eax, [RAM_PAL + r8 * 4]
     mov r11d, ecx
     cld
 .row:
@@ -194,6 +226,13 @@ hal_blit_rect:
     dec eax
     jnz .row
 .ret:
+    ret
+
+hal_icon_row:
+    ; edi = icon_id (0..6), esi = row (0..11) -> eax = 12-bit row mask
+    imul edi, 24
+    lea rcx, [rel icon_bitmaps + rdi]
+    movzx eax, word [rcx + rsi * 2]
     ret
 
 hal_cursor_row:
@@ -864,12 +903,14 @@ exc_common:
     ret
 
 ; ============================================================================
-; Stage 7: Primary ATA PIO LBA28 Driver (0x1F0..0x1F7, Polling w/ nIEN)
+; Stage 7/9: Unified Multi-Disk ATA PIO LBA28 Driver (Primary/Slave/Secondary)
+; hal_ata_io(edi=lba, rsi=buf, edx=flags) -> eax=1 ok, 0 fail
+;   flags: bit0=write, bit1=slave(0xF0), bit2=secondary(0x170/0x376), bit3=fast_probe
 ; ============================================================================
 
 ata_wait_not_bsy:
-    mov dx, 0x1F7
-    mov ecx, 0x100000
+    lea edx, [r11d + 7]
+    mov ecx, r10d
 .awb_loop:
     in al, dx
     test al, 0x80
@@ -884,8 +925,8 @@ ata_wait_not_bsy:
     ret
 
 ata_wait_drq:
-    mov dx, 0x1F7
-    mov ecx, 0x100000
+    lea edx, [r11d + 7]
+    mov ecx, r10d
 .awd_loop:
     in al, dx
     test al, 0x21            ; ERR or DF
@@ -905,97 +946,105 @@ ata_wait_drq:
     clc
     ret
 
-ata_setup:
-    ; edi = LBA28, r10b = command (0x20 read / 0x30 write)
-    mov dx, 0x1F7
-    in al, dx
-    cmp al, 0xFF
-    je .as_fail
-
+hal_ata_io:
+    push rbx
+    push r12
+    mov r12d, edx            ; flags
+    mov r11d, 0x1F0
+    mov r9d, 0x3F6
+    test r12d, 4
+    jz .ai_ports_ok
+    mov r11d, 0x170
+    mov r9d, 0x376
+.ai_ports_ok:
+    mov r10d, 0x100000
+    test r12d, 8
+    jz .ai_tmo_ok
+    mov r10d, 0x4000
+.ai_tmo_ok:
     ; Disable ATA IRQ (nIEN=1)
-    mov dx, 0x3F6
+    mov dx, r9w
     mov al, 0x02
     out dx, al
 
-    call ata_wait_not_bsy
-    jc .as_fail
-
-    ; Primary Master + LBA + bits 24..27
+    ; Select drive (0xE0 master / 0xF0 slave) + LBA bits 24..27
     mov eax, edi
     shr eax, 24
     and al, 0x0F
     or al, 0xE0
-    mov dx, 0x1F6
+    test r12d, 2
+    jz .ai_master
+    or al, 0x10
+.ai_master:
+    lea edx, [r11d + 6]
     out dx, al
 
     ; 400ns settle delay
-    mov dx, 0x3F6
+    mov dx, r9w
     in al, dx
     in al, dx
     in al, dx
     in al, dx
 
-    mov dx, 0x1F2
-    mov al, 1                ; 1 sector
+    ; Floating-bus / missing-drive check
+    lea edx, [r11d + 7]
+    in al, dx
+    test al, al
+    jz .ai_fail
+    cmp al, 0xFF
+    je .ai_fail
+
+    call ata_wait_not_bsy
+    jc .ai_fail
+
+    lea edx, [r11d + 2]
+    mov al, 1
     out dx, al
-    mov dx, 0x1F3
+    lea edx, [r11d + 3]
     mov eax, edi
     out dx, al
-    mov dx, 0x1F4
+    lea edx, [r11d + 4]
     shr eax, 8
     out dx, al
-    mov dx, 0x1F5
+    lea edx, [r11d + 5]
     shr eax, 8
     out dx, al
-    mov dx, 0x1F7
-    mov al, r10b
+    lea edx, [r11d + 7]
+    mov al, 0x20
+    test r12d, 1
+    jz .ai_cmd
+    mov al, 0x30
+.ai_cmd:
     out dx, al
 
     call ata_wait_drq
-    jc .as_fail
-    clc
-    ret
-.as_fail:
-    stc
-    ret
+    jc .ai_fail
 
-hal_ata_read:
-    ; edi = LBA28, rsi = dst buffer (512 B) -> rax = 1 ok, 0 fail
-    mov r10b, 0x20
-    call ata_setup
-    jc .ar_fail
+    mov dx, r11w
+    mov ecx, 256
+    cld
+    test r12d, 1
+    jnz .ai_write
     mov rdi, rsi
-    mov dx, 0x1F0
-    mov ecx, 256
-    cld
     rep insw
-    mov eax, 1
-    ret
-.ar_fail:
-    xor eax, eax
-    ret
-
-hal_ata_write:
-    ; edi = LBA28, rsi = src buffer (512 B) -> rax = 1 ok, 0 fail
-    mov r10b, 0x30
-    call ata_setup
-    jc .aw_fail
-    mov dx, 0x1F0
-    mov ecx, 256
-    cld
+    jmp .ai_ok
+.ai_write:
 .aw_pio:
     lodsw
     out dx, ax
     loop .aw_pio
-    ; Flush write cache
-    mov dx, 0x1F7
-    mov al, 0xE7
+    lea edx, [r11d + 7]
+    mov al, 0xE7             ; CACHE FLUSH
     out dx, al
     call ata_wait_not_bsy
+.ai_ok:
     mov eax, 1
-    ret
-.aw_fail:
+    jmp .ai_ret
+.ai_fail:
     xor eax, eax
+.ai_ret:
+    pop r12
+    pop rbx
     ret
 
 section .rodata.hal
@@ -1050,6 +1099,37 @@ palette:
     dd 0x00E0B060   ; 21 Soft phosphor amber headers inside dark Shell
     dd 0x008A909B   ; 22 Inactive window warm-grey titlebar
 
+theme_slots:
+    db 0, 1, 2, 3, 4, 5, 6, 9, 17, 19
+
+theme_overrides:
+    ; 1 = Graphite
+    dd 0x00252930, 0x001E2228, 0x003A404A, 0x00484F5B, 0x002E333B
+    dd 0x00181B20, 0x002B3038, 0x005C7FA3, 0x00333942, 0x00EAECEF
+    ; 2 = Amber
+    dd 0x003D362E, 0x00342E27, 0x00DDD5C7, 0x00E8E1D5, 0x00C7BCAE
+    dd 0x0033291E, 0x00F7F3EB, 0x009A6324, 0x00ECE5D8, 0x00231C14
+    ; 3 = Paper
+    dd 0x00B8BEC6, 0x00A9B0B9, 0x00E6E8EC, 0x00F2F4F6, 0x00CDD2D9
+    dd 0x002F3540, 0x00FFFFFF, 0x002F4F75, 0x00F0F2F5, 0x00111317
+
+; 7 custom original 12x12 1-bit pixel icons (168 B total)
+icon_bitmaps:
+    ; 0: Rattus OS crest (mouse/rat silhouette)
+    dw 0x606, 0xF0F, 0x9F9, 0x696, 0x204, 0x5AA, 0x204, 0x4F2, 0x462, 0x204, 0x1F8, 0x000
+    ; 1: Shell (>_)
+    dw 0xFFE, 0x802, 0x902, 0x882, 0x842, 0x882, 0x902, 0x802, 0x87A, 0x802, 0xFFE, 0x000
+    ; 2: Notepad (folded page + lines)
+    dw 0x7E0, 0x430, 0x428, 0x43C, 0x404, 0x5F4, 0x404, 0x5F4, 0x404, 0x5B4, 0x404, 0x7FC
+    ; 3: Calc (screen + keypad)
+    dw 0x7FE, 0x402, 0x5FE, 0x402, 0x552, 0x402, 0x552, 0x402, 0x552, 0x402, 0x7FE, 0x000
+    ; 4: SysInfo (CPU chip)
+    dw 0x248, 0x7FE, 0xC03, 0x5FA, 0xD0B, 0x50A, 0xD0B, 0x5FA, 0xC03, 0x7FE, 0x248, 0x000
+    ; 5: Files (folder)
+    dw 0x7C0, 0x820, 0xFFE, 0x802, 0x802, 0x802, 0x802, 0x802, 0x802, 0x802, 0xFFE, 0x000
+    ; 6: Settings (sliders)
+    dw 0x000, 0x080, 0xFFE, 0x080, 0x000, 0x010, 0xFFE, 0x010, 0x000, 0x200, 0xFFE, 0x200
+
 cursor_bitmap:
     dd (0x8000 << 16) | 0x0000
     dd (0xC000 << 16) | 0x0000
@@ -1086,13 +1166,13 @@ str_pool:
     db "Notepad", 0                                           ; 2
     db "Calc", 0                                              ; 3
     db "SysInfo", 0                                           ; 4
-    db "Rattus OS 3.0 (64-bit Blood Kernel)", 0                 ; 5
+    db "Rattus OS 4.0 (64-bit Blood Kernel)", 0                 ; 5
     db "Type 'help' for commands.", 0                         ; 6
     db "help ver mem cpu ps df sync run hexdump", 0           ; 7
-    db "lspci net ping ls cat write rm date cls halt", 0      ; 8
+    db "lspci net ping install ls cat write rm cls", 0        ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
-    db "OS:   Rattus OS 3.0 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + PCI/NET", 0                      ; 11
+    db "OS:   Rattus OS 4.0 (x86-64)", 0                      ; 10
+    db "Kern: Blood 0.0.28 + UEFI/NET", 0                     ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
@@ -1176,10 +1256,10 @@ str_pool:
     db " pkts", 0                                             ; 92
     db "PING ", 0                                             ; 93
     db ": 56 data bytes", 0                                   ; 94
-    db "64 bytes from ", 0                                    ; 95
-    db ": icmp_seq=", 0                                       ; 96
+    db "64B from ", 0                                         ; 95
+    db ": seq=", 0                                            ; 96
     db " ttl=", 0                                             ; 97
-    db " time=", 0                                            ; 98
+    db " t=", 0                                               ; 98
     db "ms", 0                                                ; 99
     db "Request timeout.", 0                                  ; 100
     db "ARP timeout.", 0                                      ; 101
@@ -1187,3 +1267,22 @@ str_pool:
     db "Net:  RTL8139 10.0.2.15", 0                           ; 103
     db "Net:  none", 0                                        ; 104
     db "00:", 0                                               ; 105
+    db "Settings", 0                                          ; 106
+    db "THEME.CFG", 0                                         ; 107
+    db "Theme:", 0                                            ; 108
+    db "Pattern:", 0                                          ; 109
+    db "Platinum", 0                                          ; 110
+    db "Graphite", 0                                          ; 111
+    db "Amber", 0                                             ; 112
+    db "Paper", 0                                             ; 113
+    db "Stipple", 0                                           ; 114
+    db "Solid", 0                                             ; 115
+    db "Grid", 0                                              ; 116
+    db "Install to Disk", 0                                   ; 117
+    db "Click again: CONFIRM", 0                              ; 118
+    db "Target: ATA ", 0                                      ; 119
+    db "No target ATA disk.", 0                               ; 120
+    db "Run 'install confirm'", 0                             ; 121
+    db "Installed 64 KB OK!", 0                               ; 122
+    db "Slave", 0                                             ; 123
+    db "Sec", 0                                               ; 124

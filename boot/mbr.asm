@@ -2,13 +2,7 @@
 [ORG 0x7C00]
 
 %ifndef KERNEL_SECTORS
-%define KERNEL_SECTORS 16
-%endif
-%ifndef IMG_BYTES
-%define IMG_BYTES 0
-%endif
-%ifndef RAW_BYTES
-%define RAW_BYTES 0
+%define KERNEL_SECTORS 30
 %endif
 
 FB_INFO_ADDR equ 0x5000
@@ -48,11 +42,13 @@ start:
     pop ds
     pop es
 
-    ; 3. Initialize boot info block @ 0x5000 (10 dwords)
+    ; 3. Zero boot info block @ 0x5000 (10 dwords) and set fallback LFB/pitch
     mov di, FB_INFO_ADDR
-    mov si, boot_defaults
+    xor eax, eax
     mov cx, 10
-    rep movsd
+    rep stosd
+    mov dword [FB_INFO_ADDR], 0xFD000000
+    mov word [FB_INFO_ADDR + 16], 3200
 
     ; 4. Read real BIOS E820 memory map -> 0x5800
     xor ebx, ebx
@@ -62,21 +58,21 @@ start:
     mov eax, 0xE820
     mov ecx, 24
     mov edx, 0x534D4150
-    mov dword [di + 20], 1
+    mov byte [di + 20], 1
     int 0x15
     jc .e820_done
     cmp eax, 0x534D4150
     jne .e820_done
-    cmp dword [di + 16], 1
+    cmp byte [di + 16], 1
     jne .e820_skip
     mov eax, [di + 8]
     add [si + 24], eax
     mov eax, [di + 12]
     adc [si + 28], eax
 .e820_skip:
-    inc dword [si + 20]
+    inc byte [si + 20]
     add di, 24
-    cmp dword [si + 20], 64
+    cmp byte [si + 20], 64
     jae .e820_done
     test ebx, ebx
     jnz .e820_next
@@ -108,17 +104,15 @@ start:
     jne .next_mode
     test byte [di], 0x80
     jz .next_mode
-    cmp word [di + 18], 800
-    jne .next_mode
-    cmp word [di + 20], 600
+    cmp dword [di + 18], (600 << 16) | 800
     jne .next_mode
     cmp byte [di + 25], 32
     jne .next_mode
 
     mov eax, [di + 40]
     mov [FB_INFO_ADDR], eax
-    movzx eax, word [di + 16]
-    mov [FB_INFO_ADDR + 16], eax
+    mov ax, [di + 16]
+    mov [FB_INFO_ADDR + 16], ax
     mov ax, 0x4F02
     mov bx, cx
     or bh, 0x40
@@ -184,9 +178,6 @@ dap:
     dw 0x0000, 0x07E0
     dq 1
 
-boot_defaults:
-    dd 0xFD000000, 0, 800, 600, 3200, 0, 0, 0, IMG_BYTES, RAW_BYTES
-
 gdt64:
     dw 23
     dd gdt64
@@ -194,5 +185,17 @@ gdt64:
     dq 0x00AF9A000000FFFF
     dq 0x00AF92000000FFFF
 
-times 510 - ($ - $$) db 0
+; Enforce <= 446 bytes so 64-byte MBR partition table (0x1BE..0x1FD) is 100% clean
+times 446 - ($ - $$) db 0
+
+%ifdef HYBRID_PART_SECTORS
+    ; Partition 1: EFI System Partition (0xEF), starting at LBA 128
+    db 0x00, 0xFE, 0xFF, 0xFF, 0xEF, 0xFE, 0xFF, 0xFF
+    dd 128
+    dd HYBRID_PART_SECTORS
+    times 48 db 0
+%else
+    times 64 db 0
+%endif
+
 dw 0xAA55

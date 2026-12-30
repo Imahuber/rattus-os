@@ -1,57 +1,70 @@
-# Rattus OS 3.0 — 13.5 KB Persistent Multitasking 64-Bit Workstation OS
+# Rattus OS 4.0 — 15.0 KB Hybrid BIOS/UEFI 64-Bit Workstation OS
 
-![Rattus OS 3.0 Desktop](docs/screenshot_v3.png)
+![Rattus OS 4.0 Desktop](docs/screenshot_v4.png)
 
-> **AI-Built Transparency Disclosure:** Rattus OS was designed, engineered, and verified exclusively by **Gemini + Antigravity** (zero Claude or ChatGPT) in **Blood `0.0.28`** + minimal bare-metal x86-64 `nasm` assembly, with **zero libc** and **zero external runtime dependencies**. Released under the **MIT License** (see [LICENSE](LICENSE)).
+> **AI-Built Transparency Disclosure:** Rattus OS was designed, engineered, and verified exclusively by **Gemini + Antigravity** (zero Claude or ChatGPT) in **Blood `0.0.28`** + minimal freestanding x86-64 `nasm` / clean-room C, with **zero GRUB**, **zero Limine**, **zero libc**, and **zero third-party runtime blobs**. Released under the **MIT License** (see [LICENSE](LICENSE)).
 
-**Rattus OS 3.0** is a real, bootable, interrupt-driven, multitasking baseline x86-64 graphical workstation OS with **persistent ATA PIO storage**, **external native binary execution via `int 0x80` syscalls**, **PCI scanning**, and a real **RTL8139 Ethernet + ARP/IPv4/ICMP stack**. Its **OS Core** (`MBR + Stage 2 ZX0+BCJ stub + compressed kernel`) fits in **13,824 bytes (13.5 KB / 27 sectors)** — **106.7× smaller than KolibriOS / MenuetOS (1.44 MB)** — styled in a timeless NeXTSTEP/BeOS-inspired **3D beveled platinum & warm-graphite workstation aesthetic** with the built-in **0-byte-on-disk BIOS 8×16 VGA ROM font**.
+**Rattus OS 4.0** is a real, bootable, interrupt-driven, multitasking baseline x86-64 graphical workstation OS — with **persistent ATA PIO storage**, **external flat-binary execution via `int 0x80` syscalls**, **PCI scanning**, **RTL8139 Ethernet + ARP/IPv4/ICMP networking**, **7 custom 12×12 pixel-art icons**, a **persisted 4-theme `Settings` app**, a **safe built-in disk installer**, and a **custom from-scratch Hybrid BIOS + UEFI bootloader (`BOOTX64.EFI`)** — all packed into an **OS Core of exactly 15,360 bytes (15.0 KB / 30 sectors)**, **96.0× smaller than KolibriOS (1.44 MB)**!
 
 ---
 
-## Exact Byte Budget vs. KolibriOS
+## Honest Size & Capability Comparison
 
-| Component | Size | Notes |
+| Operating System | Size | Architecture / GUI | Persistence & Net |
+|---|---:|---|---|
+| **Rattus OS 4.0 (OS Core)** | **15.0 KB (15,360 B)** | 64-bit x86-64, 800×600×32bpp GUI, 6 apps, 12×12 icons, BIOS+UEFI | ATA PIO FS + RTL8139 ICMP `ping` + `int 0x80` bins |
+| **FreeRTOS (kernel only)** | ~6 KB – 15 KB | MCU RTOS, **no desktop GUI** | Add-on libraries required |
+| **MikeOS** | 64 KB (floppy subset) | 16-bit Real Mode, text-only CLI | Basic FAT12 |
+| **KolibriOS / MenuetOS** | 1,440 KB (1.44 MB) | 32-bit x86 ASM, full desktop GUI + apps | Full FAT/ext + TCP/IP stack |
+
+---
+
+## Exact Byte Budget
+
+| Artifact | Size | Notes |
 |---|---:|---|
-| **MBR Boot Sector** (`boot/mbr.asm`) | **512 B** | Disk load (INT 13h LBA), BIOS 8×16 VGA ROM font copy, BIOS E820 RAM map, VBE 800×600×32bpp LFB, Fast A20, 4 GiB 4-level page tables, 64-bit Long Mode switch |
-| **Stage 2 Decompressor** (`boot/stage2.asm`) | **189 B** | 64-bit self-extracting **ZX0** decompressor + bijective x86 `E8` BCJ reverse CALL filter (unpacks kernel straight to `0x100000`) |
-| **Embedded `HELLO.BIN`** (`apps/hello.asm`) | **92 B** | Standalone external x86-64 flat binary pre-seeded on RattusFS, invoking real `int 0x80` syscalls |
-| **Kernel Payload (ZX0+BCJ)** | **12,876 B** | Compresses the **21,124 B** uncompressed Blood `0.0.28` + NASM HAL kernel to **61.0%** (bit-exact self-verified at build time) |
-| **Raw Combined OS Core** | **13,577 B** | `512 + 189 + 12,876` bytes |
-| **OS Core (512 B-padded)** | **13,824 B** | **13.5 KB (27 sectors)** — **106.7× smaller than KolibriOS (1,474,560 B)** |
-| **Total Disk Image** (`build/rattus-os.img`) | **65,536 B** | **64.0 KB (128 sectors)**: 32 KB OS Core Zone (LBA `0..62`) + **32 KB persistent RattusFS v1 partition** (LBA `63..127`) |
+| **MBR Boot Sector** (`boot/mbr.asm`) | **512 B** | `<= 446 B` code (INT 13h LBA, 0-byte BIOS 8×16 font, E820, VBE, Long Mode) + spec-compliant 64 B PT + `0xAA55` |
+| **Stage 2 Decompressor** (`boot/stage2.asm`) | **233 B** | 64-bit self-extracting **ZX0** + bijective x86 `E8` BCJ reverse filter |
+| **Embedded `HELLO.BIN`** (`apps/hello.asm`) | **92 B** | Standalone external x86-64 binary pre-seeded on RattusFS (`int 0x80`) |
+| **Kernel Payload (ZX0+BCJ)** | **14,355 B** | Compresses **23,521 B** Blood `0.0.28` + HAL kernel to **61.0%** (bit-exact verified) |
+| **OS Core (512 B-padded)** | **15,360 B** | **15.0 KB exact (30 sectors)** — **96.0× smaller than KolibriOS** |
+| **BIOS Disk Image** (`build/rattus-os.img`) | **65,536 B** | 64.0 KB = 32 KB Core Zone + 32 KB persistent RattusFS v1 |
+| **UEFI Bootloader** (`build/BOOTX64.EFI`) | **19,968 B** | Clean-room C + UEFI GOP + ZX0+BCJ (zero GRUB/Limine) |
+| **Hybrid BIOS+UEFI Image** (`build/rattus-os-hybrid.img`) | **4,194,304 B** | 4.0 MB bootable on both Legacy BIOS and modern UEFI (`edk2-ovmf` verified) |
 
 ---
 
-## What Boots & Works in 13.5 KB OS Core
+## Automated Judge Verification (`tools/judge.py`)
+12 / 12 automated QEMU checks passing:
+- Hard size gate (`MBR == 512 B`, `OS Core <= 15,360 B`, `BOOTX64.EFI`, `rattus-os-hybrid.img`)
+- Multi-RAM zero-exception boot (`-m 64M` & `-m 256M`, real `IDT=0000000000209000 00000fff`)
+- 5-task scheduler (`ps`), live `IRQ0` ticks, and `int 0x80` syscalls
+- `run HELLO.BIN` → `Hello from HELLO.BIN (PID=2) via int 0x80! [EXIT 0]`
+- `lspci` (`10EC:8139`), `net` MAC readout, and unclipped `ping 10.0.2.2` (`64B from 10.0.2.2: seq=1 ttl=255 t=0ms`)
+- Two-boot ATA PIO reboot persistence (`PERSIST.TXT`)
+- GUI `Calc` (`9*9=81`, `/0=ERR: DIV/0`) & `docs/screenshot_v4.png`
+- **`Settings` persistence:** switch to `Amber` → `[Save]` → cold reboot → `THEME.CFG=20` & matching pixel verified
+- **Live Disk Installer proof:** `install confirm` to blank 2nd disk → cold-boot `target.img` standalone with `HELLO.BIN`
+- **Real UEFI boot proof (`edk2-ovmf`):** `build/rattus-os-hybrid.img` → `BOOTX64.EFI` → Blood kernel + `HELLO.BIN` + `10EC:8139`
 
-### Stage 6 — Real 64-Bit Kernel Core
-- **256-Entry 64-Bit IDT (`lidt` @ `0x209000`):** Full CPU exception handlers (`0..31`) rendering a crimson **Kernel Panic Screen** (vector, error code, `RIP`, `CR2` on framebuffer + COM1).
-- **8259 PIC + 100 Hz PIT + IRQ Ring Buffers:** Unmasked `IRQ0` (PIT 100 Hz), `IRQ1` (PS/2 keyboard), `IRQ12` (PS/2 mouse), and `sti; hlt` idle sleep.
-- **5-Task Scheduler & `int 0x80` Syscall ABI:** `compositor`, `shell`, `sysmon`, `bg_worker`, `idle` tracked via Shell `ps`, with `SYS_WRITE (1)`, `SYS_YIELD (2)`, `SYS_EXIT (3)`, `SYS_GETPID (4)`, `SYS_UPTIME (5)`.
-
-### Stage 7 — Persistent ATA PIO Storage & GUI `Files` Manager
-- **Primary ATA PIO LBA28 Driver (`0x1F0..0x1F7`):** `nIEN` polling + `CACHE FLUSH` (`0xE7`) backing **RattusFS v1** (superblock @ LBA `63`, 16 × 2 KB slots @ LBA `64..127`). Every Shell `write`/`rm`/`sync`, Notepad `[Save]`, and Files `[Del]` survives full QEMU restarts.
-
-### Stage 8 — External Binaries, PCI/RTL8139 Networking & Classic Workstation UI
-- **Stage 8A (`run <file>`, `hexdump <file>`):** Loads flat x86-64 binaries from RattusFS into `0x240000`, executes them via `int 0x80` syscalls, captures output, and returns cleanly on `SYS_EXIT` (`[EXIT 0]`). Pre-seeded with **`HELLO.BIN`** (`92 B`).
-- **Stage 8B (`lspci`, `net`, `ping [ip]`):** Scans PCI bus 0 (`0xCF8`/`0xCFC`), drives **RTL8139 (`10EC:8139`)** with Bus Mastering + DMA RX/TX rings, and implements **Ethernet + ARP + IPv4 + ICMP Echo** (`10.0.2.15/24`, gateway `10.0.2.2`).
-- **Stage 8C — Classic Workstation UI:** NeXTSTEP/BeOS-inspired 3D beveled platinum chrome (`#D8DBE0`), woven slate desktop stipple, sunken charcoal Shell terminal with phosphor sage/amber accents, light paper `Files`/`SysInfo`/`Notepad` interiors, tactile 3D beveled `Calc` keys, zero neon cyan, and a clean non-overlapping 4-pane default layout.
+Checksums are stored in [SHA256SUMS.txt](SHA256SUMS.txt).
 
 ---
 
-## Build, Automated QA Judge & Run
+## Build & Run
 
 ```bash
-./build.sh              # Build build/rattus-os-core.bin (13.5 KB) & build/rattus-os.img (64 KB)
-python3 tools/judge.py  # Run full automated multi-boot QA judge (Stages 6, 7 & 8)
+./build.sh              # Build BIOS (64 KB), UEFI BOOTX64.EFI, and Hybrid (4 MB) images
+python3 tools/judge.py  # Run all 12 automated BIOS, Installer & OVMF UEFI proofs
 ./run.sh                # Launch live in QEMU with RTL8139 networking
 ```
 
 ### Hardware Flashing Safety Warning
-> **CAUTION:** Writing a raw disk image with `dd` **permanently destroys all data** on the target device. Always test in QEMU (`./run.sh`) first, verify the exact USB block device with `lsblk`, and use Legacy BIOS boot mode.
+> **CAUTION:** Writing a raw disk image with `dd` **permanently destroys all data** on the target drive. Always test in QEMU (`./run.sh`) first and verify the exact USB block device with `lsblk`.
 
 ```bash
-sudo dd if=build/rattus-os.img of=/dev/sdX bs=512 status=progress conv=fsync
+# Legacy BIOS + UEFI Hybrid USB stick (replace /dev/sdX carefully)
+sudo dd if=build/rattus-os-hybrid.img of=/dev/sdX bs=1M status=progress conv=fsync
 ```
 
 ## License

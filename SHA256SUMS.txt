@@ -1,0 +1,4 @@
+e9c8a29cdb6d00d3936f585e7b841e7ce17f99daa0da3271f57e960069d2ab9d  build/rattus-os-core.bin
+7a6e5bba3cb395aedddb1de27d3ec4af5996a41d9796235d82ac5c5a6dd4b7e9  build/rattus-os.img
+c8173c0c0890d82517fa2f0ecbf16d368eab701708fed18bf3007e4df6532058  build/rattus-os-hybrid.img
+78b50075a3a37b808c53e39844b6742049c61e735063ede0c7d0b323b287fa34  build/BOOTX64.EFI

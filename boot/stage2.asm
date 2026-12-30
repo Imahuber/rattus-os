@@ -2,6 +2,13 @@ default abs
 [BITS 64]
 [ORG 0x7E00]
 
+%ifndef IMG_BYTES
+%define IMG_BYTES 0
+%endif
+%ifndef RAW_BYTES
+%define RAW_BYTES 0
+%endif
+
 KERNEL_ADDR equ 0x100000
 
 ; Entered directly in 64-bit Long Mode from the 512-byte MBR!
@@ -92,6 +99,10 @@ start64:
     inc ebx
     jmp .bcj_loop
 .bcj_done:
+    mov dword [0x5008], 800
+    mov dword [0x500C], 600
+    mov dword [0x5020], IMG_BYTES
+    mov dword [0x5024], RAW_BYTES
     jmp rsi
 
 zx0_payload:
