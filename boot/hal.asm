@@ -1297,7 +1297,7 @@ str_pool:
     db "scan shield lspci net ping install hexdump ls cat write rm cls", 0 ; 8
     db "Unknown command. Type 'help'.", 0                     ; 9
     db "OS:   Rattus OS 6.0 (x86-64)", 0                      ; 10
-    db "Kern: Blood 0.0.28 + Heap/WP/NX", 0                   ; 11
+    db "Kern: Blood 0.0.28 Heap/WP/NX", 0                     ; 11
     db "CPU:  ", 0                                            ; 12
     db "Vendor: ", 0                                          ; 13
     db "RAM:  ", 0                                            ; 14
