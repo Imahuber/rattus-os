@@ -1,8 +1,12 @@
 Package {
     name: "rattus_kernel"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "rattus_kernel.main"
     ffi: Ffi {
-        symbols: ["hal_poke32", "hal_outb", "hal_halt", "hal_fb_addr", "hal_fb_width", "hal_fb_height", "hal_fb_pitch"]
+        symbols: [
+            "hal_poke32", "hal_inb", "hal_outb", "hal_halt",
+            "hal_fb_addr", "hal_fb_width", "hal_fb_height", "hal_fb_pitch",
+            "hal_glyph", "hal_scancode", "hal_str_ch", "hal_cmd_get", "hal_cmd_set"
+        ]
     }
 }
