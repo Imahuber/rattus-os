@@ -9,7 +9,7 @@ extern service Hal {
     fn fb_width() -> u32 = "hal_fb_width"
     fn fb_height() -> u32 = "hal_fb_height"
     fn fb_pitch() -> u32 = "hal_fb_pitch"
-    fn glyph(ch: u8) -> u16 = "hal_glyph"
+    fn font_row(ch: u8, row: u8) -> u8 = "hal_font_row"
     fn scancode(sc: u8) -> u8 = "hal_scancode"
     fn str_ch(off: u32) -> u8 = "hal_str_ch"
     fn cmd_get(idx: u64) -> u8 = "hal_cmd_get"
@@ -32,14 +32,14 @@ fn fill_rect(fb: u64, pitch: u32, x0: u32, y0: u32, w: u32, h: u32, color: u32) 
 
 @overflow(wrap)
 fn draw_char(fb: u64, pitch: u32, x0: u32, y0: u32, ch: u8, color: u32) needs { Hal } {
-    let bits = Hal.glyph(ch).to_u32()
     let row: u32 = 0
-    while row < 5 {
+    while row < 16 {
+        let bits = Hal.font_row(ch, row.to_u8()).to_u32()
+        let row_addr = fb + (y0 + row).to_u64() * pitch.to_u64() + x0.to_u64() * 4
         let col: u32 = 0
-        while col < 3 {
-            let shift: u32 = 14 - (row * 3 + col)
-            if ((bits >> shift) & 1) != 0 {
-                fill_rect(fb, pitch, x0 + col * 2, y0 + row * 2, 2, 2, color)
+        while col < 8 {
+            if ((bits >> (7 - col)) & 1) != 0 {
+                Hal.poke32(row_addr + col.to_u64() * 4, color)
             }
             col += 1
         }
@@ -58,7 +58,7 @@ fn print_str(fb: u64, pitch: u32, x0: u32, y0: u32, off: u32, color: u32, to_ser
             }
             return
         }
-        draw_char(fb, pitch, x0 + i * 8, y0, c, color)
+        draw_char(fb, pitch, x0 + i * 9, y0, c, color)
         if to_serial != 0 {
             Hal.outb(0x3F8, c)
         }
@@ -68,7 +68,13 @@ fn print_str(fb: u64, pitch: u32, x0: u32, y0: u32, off: u32, color: u32, to_ser
 
 @overflow(wrap)
 fn clear_shell_body(fb: u64, pitch: u32) needs { Hal } {
-    fill_rect(fb, pitch, 120, 106, 560, 394, 0x00141B29)
+    fill_rect(fb, pitch, 90, 106, 620, 414, 0x00141B29)
+}
+
+@overflow(wrap)
+fn draw_prompt(fb: u64, pitch: u32, y: u32) needs { Hal } {
+    draw_char(fb, pitch, 106, y, 62, 0x0038BDF8)
+    fill_rect(fb, pitch, 124, y + 14, 8, 2, 0x0038BDF8)
 }
 
 @overflow(wrap)
@@ -79,25 +85,27 @@ pub fn main() {
         let h = Hal.fb_height()
         let pitch = Hal.fb_pitch()
 
-        // Desktop + taskbar + shell window
-        fill_rect(fb, pitch, 0, 0, w, h, 0x0010141C)
-        fill_rect(fb, pitch, 0, 0, w, 28, 0x001A202C)
-        fill_rect(fb, pitch, 0, 28, w, 2, 0x0038BDF8)
-        print_str(fb, pitch, 12, 9, 0, 0x0038BDF8, 0)
+        // Desktop + Top Bar
+        fill_rect(fb, pitch, 0, 0, w, h, 0x000D1117)
+        fill_rect(fb, pitch, 0, 0, w, 32, 0x00161B22)
+        fill_rect(fb, pitch, 0, 32, w, 2, 0x0038BDF8)
+        print_str(fb, pitch, 14, 8, 0, 0x00E2E8F0, 0)
 
-        fill_rect(fb, pitch, 119, 79, 562, 422, 0x0038BDF8)
-        fill_rect(fb, pitch, 120, 80, 560, 420, 0x00141B29)
-        fill_rect(fb, pitch, 120, 80, 560, 26, 0x000F172A)
-        fill_rect(fb, pitch, 660, 86, 14, 14, 0x00EF4444)
-        print_str(fb, pitch, 132, 88, 14, 0x00E2E8F0, 0)
+        // Centered Shell Window (620x446)
+        fill_rect(fb, pitch, 89, 73, 622, 448, 0x0038BDF8)
+        fill_rect(fb, pitch, 90, 74, 620, 446, 0x00141B29)
+        fill_rect(fb, pitch, 90, 74, 620, 32, 0x000F172A)
+        fill_rect(fb, pitch, 686, 83, 14, 14, 0x00EF4444)
+        print_str(fb, pitch, 106, 82, 14, 0x00E2E8F0, 0)
 
-        print_str(fb, pitch, 132, 118, 20, 0x0038BDF8, 1)
-        print_str(fb, pitch, 132, 134, 47, 0x004ADE80, 1)
+        // Startup Banner
+        print_str(fb, pitch, 106, 118, 20, 0x0038BDF8, 1)
+        print_str(fb, pitch, 106, 140, 56, 0x004ADE80, 1)
 
-        let row_y: u32 = 156
-        let col_x: u32 = 148
+        let row_y: u32 = 172
+        let col_x: u32 = 124
         let cmd_len: u32 = 0
-        draw_char(fb, pitch, 132, row_y, 62, 0x0038BDF8)
+        draw_prompt(fb, pitch, row_y)
 
         while true {
             let status = Hal.inb(0x64)
@@ -106,49 +114,58 @@ pub fn main() {
                 if sc < 128 {
                     let ch = Hal.scancode(sc)
                     if ch == 13 {
+                        // Erase cursor underline before newline
+                        fill_rect(fb, pitch, col_x, row_y + 14, 8, 2, 0x00141B29)
                         Hal.outb(0x3F8, 10)
                         let c0 = Hal.cmd_get(0)
                         let c1 = Hal.cmd_get(1)
                         let c2 = Hal.cmd_get(2)
-                        row_y += 16
-                        if row_y > 460 {
+                        row_y += 22
+                        if row_y > 476 {
                             clear_shell_body(fb, pitch)
                             row_y = 118
                         }
-                        if cmd_len == 3 && c0 == 86 && c1 == 69 && c2 == 82 {
-                            print_str(fb, pitch, 132, row_y, 20, 0x0038BDF8, 1)
-                            row_y += 16
-                        } else if cmd_len == 4 && c0 == 72 && c1 == 69 && c2 == 76 {
-                            print_str(fb, pitch, 132, row_y, 47, 0x004ADE80, 1)
-                            row_y += 16
-                        } else if cmd_len == 3 && c0 == 77 && c1 == 69 && c2 == 77 {
-                            print_str(fb, pitch, 132, row_y, 69, 0x00FACC15, 1)
-                            row_y += 16
-                        } else if cmd_len == 3 && c0 == 67 && c1 == 76 && c2 == 83 {
+                        if cmd_len == 3 && c0 == 118 && c1 == 101 && c2 == 114 {
+                            print_str(fb, pitch, 106, row_y, 20, 0x0038BDF8, 1)
+                            row_y += 22
+                        } else if cmd_len == 4 && c0 == 104 && c1 == 101 && c2 == 108 {
+                            print_str(fb, pitch, 106, row_y, 56, 0x004ADE80, 1)
+                            row_y += 22
+                        } else if cmd_len == 3 && c0 == 109 && c1 == 101 && c2 == 109 {
+                            print_str(fb, pitch, 106, row_y, 92, 0x00FACC15, 1)
+                            row_y += 22
+                        } else if cmd_len == 3 && c0 == 99 && c1 == 108 && c2 == 115 {
                             clear_shell_body(fb, pitch)
                             row_y = 118
-                        } else if cmd_len == 4 && c0 == 72 && c1 == 65 && c2 == 76 {
+                        } else if cmd_len == 4 && c0 == 104 && c1 == 97 && c2 == 108 {
                             Hal.halt()
+                        } else if cmd_len > 0 {
+                            print_str(fb, pitch, 106, row_y, 140, 0x00F87171, 1)
+                            row_y += 22
                         }
-                        if row_y > 460 {
+                        if row_y > 476 {
                             clear_shell_body(fb, pitch)
                             row_y = 118
                         }
                         cmd_len = 0
-                        col_x = 148
-                        draw_char(fb, pitch, 132, row_y, 62, 0x0038BDF8)
+                        col_x = 124
+                        draw_prompt(fb, pitch, row_y)
                     } else if ch == 8 {
                         if cmd_len > 0 {
+                            fill_rect(fb, pitch, col_x, row_y + 14, 8, 2, 0x00141B29)
                             cmd_len -= 1
-                            col_x -= 8
-                            fill_rect(fb, pitch, col_x, row_y, 8, 12, 0x00141B29)
+                            col_x -= 9
+                            fill_rect(fb, pitch, col_x, row_y, 9, 16, 0x00141B29)
+                            fill_rect(fb, pitch, col_x, row_y + 14, 8, 2, 0x0038BDF8)
                         }
-                    } else if ch != 0 && cmd_len < 48 {
+                    } else if ch != 0 && cmd_len < 56 {
+                        fill_rect(fb, pitch, col_x, row_y + 14, 8, 2, 0x00141B29)
                         Hal.cmd_set(cmd_len.to_u64(), ch)
                         draw_char(fb, pitch, col_x, row_y, ch, 0x00F8FAFC)
                         Hal.outb(0x3F8, ch)
                         cmd_len += 1
-                        col_x += 8
+                        col_x += 9
+                        fill_rect(fb, pitch, col_x, row_y + 14, 8, 2, 0x0038BDF8)
                     }
                 }
             }

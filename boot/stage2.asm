@@ -8,6 +8,24 @@ VBE_INFO_BUF equ 0x5200
 VBE_MODE_BUF equ 0x5400
 
 stage2_entry:
+    ; Copy built-in BIOS 8x16 VGA ROM font (256 glyphs = 4096 bytes) to 0x6000 (0 bytes on disk!)
+    push es
+    mov ax, 0x1130
+    mov bh, 0x06
+    int 0x10
+    push ds
+    push es
+    pop ds
+    mov si, bp
+    xor ax, ax
+    mov es, ax
+    mov di, 0x6000
+    mov cx, 2048
+    cld
+    rep movsw
+    pop ds
+    pop es
+
     ; Query VBE controller info (0x4F00) and find 800x600x32bpp LFB mode
     mov dword [VBE_INFO_BUF], 0x32454256 ; "VBE2"
     mov ax, 0x4F00

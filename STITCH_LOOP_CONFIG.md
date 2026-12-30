@@ -22,7 +22,7 @@ Every single PR MUST:
    - Final padded disk image (build/rattus-os.img)
 2. Strictly reduce build/kernel.bin raw bytes (and total sectors whenever crossing a 512-byte boundary) OR add a real compression/packing layer (ZX0/LZSA/LZMA2 + tiny x86 decompressor stub) that produces a smaller bootable build/rattus-os.img.
 3. Scour the entire codebase and disassembly (nm --size-sort, objdump -d, Ghidra) for size wins:
-   - Tighter 3x5 / 3x4 bit-packed font encoding or shared glyph bitmasks
+   - Keep the 0-byte BIOS 8x16 VGA ROM font (INT 10h AX=1130h BH=06h) for 100% public-grade readability — NEVER downgrade to unreadable micro-fonts
    - Shorter x86-64 encodings in boot/stage2.asm & boot/hal.asm (32-bit ops, xor/test/lea tricks, compact register allocation)
    - Blood kernel IR / LLVM -Oz size wins (eliminating redundant stack spills, merging draw loops, compact string/command dispatch)
    - Framebuffer drawing & UI tricks (palette indices instead of 32-bit RGB literals, shared rect/border loops)
