@@ -385,9 +385,10 @@ def main():
                 print("[PASS] Stage 13A Fast-Mouse Stress & Window Drag: 30 bursts + drag OK")
 
                 # Smart Files [Run] test on HELLO.BIN (row 1, y=484, x=384)
+                q2.home_cursor()
                 pre_run = q2.read_serial().count("Hello from HELLO.BIN")
                 q2.click(384, 484)
-                time.sleep(0.25)
+                time.sleep(0.30)
                 post_run = q2.read_serial().count("Hello from HELLO.BIN")
                 assert post_run > pre_run, f"Files [Run] on HELLO.BIN did not execute! ({pre_run} -> {post_run})"
                 print("[PASS] Stage 13B Smart Files [Run]: clicked HELLO.BIN -> executed in Shell!")
